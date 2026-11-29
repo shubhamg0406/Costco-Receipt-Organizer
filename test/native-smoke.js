@@ -7,16 +7,20 @@ const pause = milliseconds => new Promise(resolve => setTimeout(resolve, millise
 const PRODUCT_URL = "https://www.costco.ca/p/-/licensed-womens-pajama-set-2-piece/4000442449";
 const IMAGE_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
 
+let requireVerification = false;
+let delayedResult = false;
 const mockServer = http.createServer((request, response) => {
   if (request.url.startsWith("/image.png")) {
     response.writeHead(200, { "Content-Type": "image/png", "Content-Length": IMAGE_PNG.length });
     return response.end(IMAGE_PNG);
   }
   if (request.url.startsWith("/search")) {
+    if (requireVerification) { response.writeHead(200, { "Content-Type": "text/html" }); return response.end("<html><body>Our systems have detected unusual traffic. Verify you are not a robot.</body></html>"); }
     const origin = `http://127.0.0.1:${mockServer.address().port}`;
-    const page = `<!doctype html><html><body><main><a href="${PRODUCT_URL}"><article><img src="${origin}/image.png" width="160" height="120" alt="Product"><h3>Licensed Women's Pajama Set, 2-piece</h3></article></a></main></body></html>`;
-    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(page) });
-    return response.end(page);
+    const page = `<!doctype html><html><body><main><a href="${PRODUCT_URL}"><article><img src="${origin}/image.png" width="160" height="120" alt="Product"><h3>Licensed Women's Pajama Set, 2-piece</h3><span>Item 1969525</span></article></a></main></body></html>`;
+    const output = delayedResult ? `<html><body><main id="delayed"></main><script>setTimeout(() => { document.getElementById("delayed").innerHTML = ${JSON.stringify(page.match(/<main>([\s\S]*)<\/main>/)[1])}; }, 2200);</script></body></html>` : page;
+    response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(output) });
+    return response.end(output);
   }
   const page = "<!doctype html><html><body><main><h1>Costco account fixture</h1></main></body></html>";
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(page) });
@@ -79,22 +83,30 @@ async function run() {
     runs.push({ opened: result, loadedUrl, toolbar, closed: true });
   }
 
+  delayedResult = true;
+  const automatic = await mainWindow.webContents.executeJavaScript(`window.receiptDesktop.findCostcoProduct({ itemNumber: "1969525", name: "K.SPADE PJ", domain: "Costco.ca" })`);
+  assert.equal(automatic.url, PRODUCT_URL);
+  delayedResult = false;
+  requireVerification = true;
+  const verificationError = await mainWindow.webContents.executeJavaScript(`window.receiptDesktop.findCostcoProduct({ itemNumber: "1969525", name: "K.SPADE PJ", domain: "Costco.ca" }).then(() => "", error => error.message)`);
+  assert(verificationError.includes("verification"));
+  requireVerification = false;
   const productResult = await mainWindow.webContents.executeJavaScript(`window.receiptDesktop.openProductBrowser({ itemNumber: "1969525", name: "K.SPADE PJ", domain: "Costco.ca" })`);
-  const productWindow = await waitFor(async () => BrowserWindow.getAllWindows().find(window => window !== mainWindow && !window.isDestroyed()), "the product-details mini browser");
-  await waitFor(async () => await productWindow.webContents.executeJavaScript(`document.querySelector("#receipt-product-browser-bar")?.innerText.includes("Saved first Costco result")`), "the first Costco result to be saved");
+  const productWindow = await waitFor(async () => BrowserWindow.getAllWindows().find(window => window !== mainWindow && !window.isDestroyed() && window.webContents.getURL().includes("receipt-product-browser")), "the product-details mini browser");
+  await waitFor(async () => await productWindow.webContents.executeJavaScript(`document.querySelector("#receipt-product-browser-bar")?.innerText.includes("Saved exact item match")`), "the first Costco result to be saved");
   const productToolbar = await productWindow.webContents.executeJavaScript(`(() => {
     const bar = document.querySelector("#receipt-product-browser-bar");
     return { text: bar.innerText, buttons: [...bar.querySelectorAll("button")].map(button => button.textContent) };
   })()`);
   const productLoadedUrl = productWindow.webContents.getURL();
   assert(productResult.query.includes("1969525"));
-  assert(productToolbar.text.includes("Saved first Costco result"));
+  assert(productToolbar.text.includes("Saved exact item match"));
   assert(productToolbar.buttons.includes("Done"));
   const savedProduct = await mainWindow.webContents.executeJavaScript(`fetch("/api/products").then(response => response.json()).then(data => data.products.find(product => String(product.key) === "1969525"))`);
   assert.equal(savedProduct.productUrl, PRODUCT_URL);
   assert.equal(savedProduct.canonicalName, "Licensed Women's Pajama Set, 2-piece");
   assert(savedProduct.imageUrl.includes("/image.png"));
-  assert.equal(savedProduct.source, "In-app Google Costco match");
+  assert.equal(savedProduct.source, "Costco listing");
   await productWindow.webContents.executeJavaScript(`[...document.querySelectorAll("#receipt-product-browser-bar button")].find(button => button.textContent === "Done").click()`);
   await waitFor(async () => productWindow.isDestroyed(), "the product-details mini browser to close");
 

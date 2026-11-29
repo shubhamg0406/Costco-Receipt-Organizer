@@ -49,6 +49,8 @@ const $$ = selector => [...document.querySelectorAll(selector)];
 const enrichmentQueue = [];
 const queuedProducts = new Set();
 let enrichmentWorkerRunning = false;
+let activeEnrichmentItem = "";
+let enrichmentPausedForVerification = false;
 
 async function loadReceipts() {
   try {
@@ -67,6 +69,7 @@ async function loadReceipts() {
   await loadSupplementalData();
   render();
   maybeScanDeals();
+  queueProductEnrichment(allItems());
 }
 
 async function loadSupplementalData() {
@@ -212,7 +215,9 @@ function enrichmentLabel(item) {
 }
 
 function enrichmentDescription(item) {
-  if (item.product?.autoMatched) return "The first matching Costco result was saved automatically. The original receipt name remains visible beside the suggestion.";
+  if (item.product?.autoMatched) return `Matched by exact item number from ${item.product.source || "a product listing"}. The original receipt name remains visible beside the suggestion.`;
+  if (item.product?.lookupStatus === "verification" || enrichmentPausedForVerification) return "Google needs human verification. Select Find Product Details to continue, then the remaining searches can resume.";
+  if (item.product?.lookupStatus === "error") return "Product search is temporarily unavailable. Use Find Product Details to retry.";
   if (item.product?.lookupStatus === "not-found") return `No automatic match was found. Use Find Product Details, open a Costco result in the mini browser, and ${PRODUCT_NAME} will save it.`;
   return item.product?.enrichmentStatus === "enriched"
     ? "This item has saved product metadata in your local library."
@@ -225,9 +230,15 @@ function productImage(item) {
 }
 
 function suggestedProductMarkup(item) {
+  if (!isProductLine(item)) return `<span class="product-thumbnail missing">—</span><span class="suggested-product-copy"><strong>—</strong><small>Fee or adjustment</small></span>`;
   const product = item.product || {};
   const matched = Boolean(product.productUrl);
-  const status = matched ? (product.autoMatched ? "Auto-matched" : "Matched") : product.lookupStatus === "not-found" ? "No match found" : "Searching…";
+  const status = matched ? (product.autoMatched ? (product.source?.includes("exact item number") ? "Exact item · " + product.source.split(" · ")[0] : "Auto-matched") : "Matched")
+    : product.lookupStatus === "verification" || enrichmentPausedForVerification ? "Search needs verification"
+    : activeEnrichmentItem === String(item.itemNumber) ? "Searching…"
+    : queuedProducts.has(String(item.itemNumber)) ? "Waiting to search"
+    : product.lookupStatus === "not-found" ? "No match found"
+    : product.lookupStatus === "error" ? "Search unavailable · retry" : "Waiting to search";
   const name = matched ? (product.canonicalName || item.name) : "Not available";
   const thumbnail = product.imageUrl
     ? `<span class="product-thumbnail"><img src="${escapeHtml(product.imageUrl)}" alt="" onerror="this.parentElement.classList.add('missing');this.remove()" /></span>`
@@ -306,11 +317,13 @@ async function saveAutomaticMatch(item, result) {
     body: JSON.stringify({
       canonicalName: cleanProductTitle(result.title) || item.name,
       productUrl: result.url,
-      source: "Automatic Google Costco match",
+      imageUrl: result.imageUrl || "",
+      source: result.source || "Automatic Google Costco match",
       autoMatched: true,
       matchQuery: result.query,
       costcoDomain: result.domain,
       lookupStatus: "matched",
+      lookupVersion: "5",
       lookupAttemptedAt: new Date().toISOString()
     })
   });
@@ -320,34 +333,48 @@ async function saveAutomaticMatch(item, result) {
 
 async function enrichProduct(item, inspectProductPage = false) {
   let product = item.product || null;
-  if (!product?.productUrl) {
-    const response = await fetch(`/api/products/${encodeURIComponent(item.itemNumber)}/auto-enrich`, { method: "POST" });
-    const data = await response.json();
-    product = data.product || product;
-    if (!response.ok && !inspectProductPage) return product;
-  }
-  if (!product?.productUrl && inspectProductPage && window.receiptDesktop?.findCostcoProduct) {
-    try {
-      const result = await window.receiptDesktop.findCostcoProduct({
-        itemNumber: item.itemNumber,
-        name: item.name,
-        domain: costcoDomainForItem(item)
+  if (!product?.productUrl && window.receiptDesktop?.findCostcoProduct) {
+    const result = await window.receiptDesktop.findCostcoProduct({ itemNumber: item.itemNumber, name: item.name, domain: costcoDomainForItem(item) });
+    product = await saveAutomaticMatch(item, result);
+    if (!product) {
+      const response = await fetch(`/api/products/${encodeURIComponent(item.itemNumber)}`, {
+        method: "PATCH", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lookupStatus: "not-found", lookupVersion: "5", lookupAttemptedAt: new Date().toISOString() })
       });
-      product = await saveAutomaticMatch(item, result) || product;
-    } catch {}
+      product = (await response.json()).product || item.product;
+    }
+  } else if (!product?.productUrl) {
+    const response = await fetch(`/api/products/${encodeURIComponent(item.itemNumber)}/auto-enrich`, { method: "POST" });
+    product = (await response.json()).product || product;
   }
-  if (inspectProductPage) product = await saveExtractedMetadata(item, product);
+  if (product?.productUrl && !product.imageUrl) {
+    product = await saveExtractedMetadata(item, product);
+    const response = await fetch(`/api/products/${encodeURIComponent(item.itemNumber)}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ metadataAttemptedAt: new Date().toISOString() })
+    });
+    product = (await response.json()).product || product;
+  }
   if (product) applyProductToState(item.itemNumber, product);
   return product;
 }
 
+function isProductLine(item) {
+  return Boolean(item.itemNumber) && !/^(?:TPD[\s/]|\/\d|ENVIRO FEE|ECO FEE|DEPOSIT|Receipt-level|Dept Ring)/i.test(item.name || "");
+}
+
 function shouldEnrichProduct(item) {
-  if (state.usingDemo || !item.itemNumber) return false;
+  if (!isProductLine(item)) return false;
+  if (state.usingDemo || !item.itemNumber || enrichmentPausedForVerification) return false;
+  if (item.product?.lookupStatus === "verification" && item.product?.lookupVersion === "5") return false;
   if (item.product?.productUrl && item.product?.imageUrl) return false;
-  if (item.product?.productUrl) return true;
-  if (item.product?.lookupStatus !== "not-found") return true;
+  if (item.product?.productUrl) {
+    const attempted = Date.parse(item.product?.metadataAttemptedAt || "");
+    return !attempted || Date.now() - attempted > 24 * 60 * 60 * 1000;
+  }
+  if (!["not-found", "error"].includes(item.product?.lookupStatus)) return true;
   const attempted = Date.parse(item.product?.lookupAttemptedAt || "");
-  return !attempted || Date.now() - attempted > 7 * 24 * 60 * 60 * 1000;
+  return !attempted || Date.now() - attempted > (item.product?.lookupStatus === "error" ? 60 * 1000 : item.product?.lookupVersion === "5" ? 7 * 24 * 60 * 60 * 1000 : 0);
 }
 
 function updateSuggestedProductCells(itemNumber) {
@@ -364,14 +391,29 @@ async function runEnrichmentQueue() {
   while (enrichmentQueue.length) {
     const job = enrichmentQueue.shift();
     const item = job.item;
+    activeEnrichmentItem = String(item.itemNumber);
+    updateSuggestedProductCells(item.itemNumber);
     try {
       await enrichProduct(item, job.inspectProductPage);
       updateSuggestedProductCells(item.itemNumber);
       if (state.selectedItem?.itemNumber === String(item.itemNumber || "")) {
         openItem(state.selectedItem.itemId, state.selectedItem.receiptId, true);
       }
-    } catch {}
+    } catch (error) {
+      const verification = /verification|not a robot|unusual traffic/i.test(error.message || "");
+      const updates = { lookupStatus: verification ? "verification" : "error", lookupAttemptedAt: new Date().toISOString(), lookupVersion: "4" };
+      applyProductToState(item.itemNumber, { ...(item.product || {}), ...updates });
+      await fetch(`/api/products/${encodeURIComponent(item.itemNumber)}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(updates) }).catch(() => {});
+      if (verification) {
+        enrichmentPausedForVerification = true;
+        enrichmentQueue.length = 0;
+        queuedProducts.clear();
+        $$('[data-suggested-product]').forEach(cell => updateSuggestedProductCells(cell.dataset.suggestedProduct));
+      }
+    }
     queuedProducts.delete(String(item.itemNumber || ""));
+    activeEnrichmentItem = "";
+    updateSuggestedProductCells(item.itemNumber);
     await new Promise(resolve => setTimeout(resolve, 300));
   }
   enrichmentWorkerRunning = false;
@@ -381,7 +423,7 @@ function queueProductEnrichment(items, prioritize = false) {
   for (const item of items) {
     const key = String(item.itemNumber || "");
     if (!key || (!prioritize && !shouldEnrichProduct(item))) continue;
-    if (!prioritize && item.product?.productUrl) continue;
+
     if (queuedProducts.has(key)) {
       if (prioritize) {
         const queuedIndex = enrichmentQueue.findIndex(job => String(job.item.itemNumber || "") === key);
@@ -394,7 +436,8 @@ function queueProductEnrichment(items, prioritize = false) {
       continue;
     }
     queuedProducts.add(key);
-    const job = { item, inspectProductPage: prioritize };
+    updateSuggestedProductCells(key);
+    const job = { item, inspectProductPage: true };
     if (prioritize) enrichmentQueue.unshift(job); else enrichmentQueue.push(job);
   }
   runEnrichmentQueue();
@@ -563,7 +606,7 @@ function renderItems() {
   $(".page-intro").textContent = `${marketName()} purchases, quantities, discounts, and refunds.`;
   const items = filteredItems();
   $("#view-content").innerHTML = `<div class="list-view-layout"><div class="library-table-head"><div class="section-label"><h2>Item library</h2><p>${items.length} item events</p></div></div><div class="table-controls"><div class="filter-tabs"><button class="filter-tab ${state.itemFilter === "all" ? "active" : ""}" data-item-filter="all">All</button><button class="filter-tab ${state.itemFilter === "purchase" ? "active" : ""}" data-item-filter="purchase">Purchases</button><button class="filter-tab ${state.itemFilter === "refund" ? "active" : ""}" data-item-filter="refund">Refunds</button><button class="filter-tab ${state.itemFilter === "adjustment" ? "active" : ""}" data-item-filter="adjustment">Adjustments</button></div><div class="toolbar-actions">${itemFilterMenu()}<label class="sort-control">Sort<select id="item-sort-select"><option value="date-desc" ${state.itemSort.key === "date" && state.itemSort.direction === "desc" ? "selected" : ""}>Newest</option><option value="date-asc" ${state.itemSort.key === "date" && state.itemSort.direction === "asc" ? "selected" : ""}>Oldest</option><option value="item-asc" ${state.itemSort.key === "item" && state.itemSort.direction === "asc" ? "selected" : ""}>Item A–Z</option><option value="item-desc" ${state.itemSort.key === "item" && state.itemSort.direction === "desc" ? "selected" : ""}>Item Z–A</option><option value="quantity-desc" ${state.itemSort.key === "quantity" && state.itemSort.direction === "desc" ? "selected" : ""}>Highest quantity</option><option value="total-desc" ${state.itemSort.key === "total" && state.itemSort.direction === "desc" ? "selected" : ""}>Highest paid</option><option value="total-asc" ${state.itemSort.key === "total" && state.itemSort.direction === "asc" ? "selected" : ""}>Lowest paid</option><option value="allocatedTax-desc" ${state.itemSort.key === "allocatedTax" && state.itemSort.direction === "desc" ? "selected" : ""}>Highest tax</option></select></label></div></div>${itemTable(items)}</div>`;
-  queueProductEnrichment(items.slice(0, Math.min(20, state.listLimits.items)));
+  queueProductEnrichment(items);
 }
 
 function renderReceipts() {
@@ -835,7 +878,7 @@ function openReceipt(id) {
   const isRefund = receiptIsRefund(receipt);
   const generatedDocument = Boolean(receipt.source?.generatedPdf);
   const carted = state.receiptCart.has(receipt.id);
-  openDrawer(`<button class="drawer-close" id="drawer-close">×</button><div class="drawer-eyebrow">${isRefund ? "Refund receipt" : "Purchase receipt"}</div><h2 class="drawer-title">${escapeHtml(receipt.store || "Costco warehouse")}</h2><div class="drawer-number">${shortDate(receipt.date)} · ${marketName(receiptMarket(receipt))} · Transaction ${escapeHtml(receipt.transactionNumber || "—")}</div><div class="detail-price"><div><span>${isRefund ? "Refunded" : "Total paid"}</span><strong>${receiptMoney(receipt, receipt.total)}</strong></div><span>${receipt.items.length} item lines · ${receipt.itemCount || receipt.items.length} units</span></div><div class="detail-grid"><div class="detail-field"><label>Subtotal</label><strong>${receiptMoney(receipt, receipt.subtotal)}</strong></div><div class="detail-field"><label>Tax</label><strong>${receiptMoney(receipt, receipt.tax)}</strong></div><div class="detail-field"><label>Receipt type</label><strong>${isRefund ? "Refund / return" : "Purchase"}</strong></div><div class="detail-field"><label>Source</label><strong>${receipt.source?.key ? generatedDocument ? "Costco Sync · local PDF" : "Costco Sync · original PDF" : "Manual PDF"}</strong></div></div><div class="drawer-actions"><button class="primary-button" id="open-pdf-button" ${receipt.hasDocument === false ? "disabled" : ""}>${generatedDocument ? "Open receipt PDF" : "Open original PDF"}</button><button class="secondary-button" id="open-receipt-folder-button" ${receipt.hasDocument === false ? "disabled" : ""}>Open containing folder</button><button class="secondary-button" id="drawer-cart-button" ${receipt.hasDocument === false ? "disabled" : ""}>${carted ? "Remove from cart" : "Add to receipt cart"}</button></div><div class="drawer-section"><h3>Events on this receipt</h3>${receipt.items.map(item => `<div class="drawer-receipt item-row" data-item-id="${item.id}" data-receipt-id="${receipt.id}"><div><strong>${escapeHtml(item.name)}${quantityLabel(item)}</strong><small>#${escapeHtml(item.itemNumber)} · ${eventLabel(item)}${adjustmentText(item) ? ` · ${escapeHtml(adjustmentText(item))}` : ""} · ${receiptMoney(receipt, item.allocatedTax)} tax</small></div><strong>${receiptMoney(receipt, item.total)}</strong></div>`).join("")}</div>`);
+  openDrawer(`<button class="drawer-close" id="drawer-close">×</button><div class="drawer-eyebrow">${isRefund ? "Refund receipt" : "Purchase receipt"}</div><h2 class="drawer-title">${escapeHtml(receipt.store || "Costco warehouse")}</h2><div class="drawer-number">${shortDate(receipt.date)} · ${marketName(receiptMarket(receipt))} · Transaction ${escapeHtml(receipt.transactionNumber || "—")}</div><div class="detail-price"><div><span>${isRefund ? "Refunded" : "Total paid"}</span><strong>${receiptMoney(receipt, receipt.total)}</strong></div><span>${receipt.items.length} item lines · ${receipt.itemCount || receipt.items.length} units</span></div><div class="detail-grid"><div class="detail-field"><label>Subtotal</label><strong>${receiptMoney(receipt, receipt.subtotal)}</strong></div><div class="detail-field"><label>Tax</label><strong>${receiptMoney(receipt, receipt.tax)}</strong></div><div class="detail-field"><label>Receipt type</label><strong>${isRefund ? "Refund / return" : "Purchase"}</strong></div><div class="detail-field"><label>Source</label><strong>${receipt.source?.key ? generatedDocument ? "Original pending · sync again" : "Costco Sync · original PDF" : "Manual PDF"}</strong></div></div><div class="drawer-actions"><button class="primary-button" id="open-pdf-button" ${receipt.hasDocument === false ? "disabled" : ""}>Open original PDF</button><button class="secondary-button" id="open-receipt-folder-button" ${receipt.hasDocument === false ? "disabled" : ""}>Open containing folder</button><button class="secondary-button" id="drawer-cart-button" ${receipt.hasDocument === false ? "disabled" : ""}>${carted ? "Remove from cart" : "Add to receipt cart"}</button></div><div class="drawer-section"><h3>Events on this receipt</h3>${receipt.items.map(item => `<div class="drawer-receipt item-row" data-item-id="${item.id}" data-receipt-id="${receipt.id}"><div><strong>${escapeHtml(item.name)}${quantityLabel(item)}</strong><small>#${escapeHtml(item.itemNumber)} · ${eventLabel(item)}${adjustmentText(item) ? ` · ${escapeHtml(adjustmentText(item))}` : ""} · ${receiptMoney(receipt, item.allocatedTax)} tax</small></div><strong>${receiptMoney(receipt, item.total)}</strong></div>`).join("")}</div>`);
   $("#open-pdf-button")?.addEventListener("click", () => openReceiptPdf(receipt));
   $("#open-receipt-folder-button")?.addEventListener("click", () => openReceiptFolder(receipt));
   $("#drawer-cart-button")?.addEventListener("click", () => { toggleReceiptCart(receipt.id); openReceipt(receipt.id); });
@@ -850,10 +893,10 @@ function openItem(itemId, receiptId, skipEnrichment = false) {
   const boughtTotal = matches.filter(match => eventType(match) === "purchase").reduce((sum, match) => sum + Number(match.total || 0), 0);
   const refundedTotal = matches.filter(match => eventType(match) === "refund").reduce((sum, match) => sum + Number(match.total || 0), 0);
   const lifetimeNet = boughtTotal + refundedTotal;
-  const costcoLinkAction = item.product?.productUrl ? `<button class="secondary-button" id="open-costco-link-button">Open Costco Link</button>` : "";
+  const costcoLinkAction = item.product?.productUrl ? `<button class="secondary-button" id="open-costco-link-button">Open product source</button>` : "";
   const receiptCartAction = `<button class="secondary-button" id="add-item-receipt-cart" ${item.receipt.hasDocument === false ? "disabled" : ""}>${state.receiptCart.has(item.receipt.id) ? "Remove receipt from cart" : "Add receipt to cart"}</button>`;
   const suggestedLabel = item.product?.productUrl ? displayName(item) : item.product?.lookupStatus === "not-found" ? "No automatic match" : "Searching automatically";
-  openDrawer(`<button class="drawer-close" id="drawer-close">×</button><div class="drawer-eyebrow">${eventType(item) === "refund" ? "Refund event" : "Purchase event"}</div>${productImage(item)}<h2 class="drawer-title">${escapeHtml(displayName(item))}${quantityLabel(item)}</h2><div class="drawer-number">Item #${escapeHtml(item.itemNumber)} · Receipt name: ${escapeHtml(item.name)}</div><div class="detail-price"><div><span>${eventType(item) === "refund" ? "Refunded" : "Total paid"}</span><strong>${money(item.total)}</strong></div><span>${enrichmentLabel(item)}</span></div><p class="metadata-note">${escapeHtml(enrichmentDescription(item))}</p><div class="detail-grid"><div class="detail-field"><label>Suggested product</label><strong>${escapeHtml(suggestedLabel)}</strong></div><div class="detail-field"><label>Costco listing</label><strong>${item.product?.productUrl ? "Matched" : "Not matched yet"}</strong></div><div class="detail-field"><label>Quantity</label><strong>${Number(item.quantity || 1)}</strong></div><div class="detail-field"><label>Unit price</label><strong>${money(item.unitAmount ?? (Number(item.grossAmount || item.amount || 0) / Number(item.quantity || 1)))}</strong></div><div class="detail-field"><label>Gross item amount</label><strong>${money(item.grossAmount ?? item.amount)}</strong></div><div class="detail-field"><label>Discount</label><strong>${Number(item.discount || 0) ? money(item.discount) : "None"}</strong></div><div class="detail-field"><label>Allocated tax</label><strong>${money(item.allocatedTax)}</strong></div><div class="detail-field"><label>Receipt date</label><strong>${shortDate(item.receipt.date)}</strong></div></div><div class="drawer-actions"><button class="primary-button" id="open-item-pdf" ${item.receipt.hasDocument === false ? "disabled" : ""}>Open Receipt</button><button class="secondary-button" id="open-item-folder-button" ${item.receipt.hasDocument === false ? "disabled" : ""}>Open Folder</button>${receiptCartAction}<button class="secondary-button" id="find-product-details-button">Find Product Details</button>${costcoLinkAction}</div><div class="drawer-section"><h3>Item position</h3><div class="detail-grid"><div class="detail-field"><label>Purchases</label><strong>${money(boughtTotal)}</strong></div><div class="detail-field"><label>Refunds</label><strong>${money(refundedTotal)}</strong></div><div class="detail-field"><label>Net position</label><strong>${money(lifetimeNet)}</strong></div><div class="detail-field"><label>Events</label><strong>${matches.length}</strong></div></div></div><div class="drawer-section"><h3>Purchase history · ${matches.length} events</h3>${matches.map(match => `<div class="drawer-receipt"><div><strong><span class="event-label ${eventClass(match)}">${eventLabel(match)}</span> · ${shortDate(match.receipt.date)}</strong><small>${escapeHtml(match.receipt.store || "Costco warehouse")} · ${adjustmentText(match) || "No adjustment"}${linkedHistoryText(match) ? ` · ${escapeHtml(linkedHistoryText(match))}` : ""} · ${money(match.allocatedTax)} tax allocated</small></div><strong>${money(match.total)}</strong></div>`).join("")}</div>`);
+  openDrawer(`<button class="drawer-close" id="drawer-close">×</button><div class="drawer-eyebrow">${eventType(item) === "refund" ? "Refund event" : "Purchase event"}</div>${productImage(item)}<h2 class="drawer-title">${escapeHtml(displayName(item))}${quantityLabel(item)}</h2><div class="drawer-number">Item #${escapeHtml(item.itemNumber)} · Receipt name: ${escapeHtml(item.name)}</div><div class="detail-price"><div><span>${eventType(item) === "refund" ? "Refunded" : "Total paid"}</span><strong>${money(item.total)}</strong></div><span>${enrichmentLabel(item)}</span></div><p class="metadata-note">${escapeHtml(enrichmentDescription(item))}</p><div class="detail-grid"><div class="detail-field"><label>Suggested product</label><strong>${escapeHtml(suggestedLabel)}</strong></div><div class="detail-field"><label>Product source</label><strong>${item.product?.productUrl ? escapeHtml(item.product.source || "Matched") : "Not matched yet"}</strong></div><div class="detail-field"><label>Quantity</label><strong>${Number(item.quantity || 1)}</strong></div><div class="detail-field"><label>Unit price</label><strong>${money(item.unitAmount ?? (Number(item.grossAmount || item.amount || 0) / Number(item.quantity || 1)))}</strong></div><div class="detail-field"><label>Gross item amount</label><strong>${money(item.grossAmount ?? item.amount)}</strong></div><div class="detail-field"><label>Discount</label><strong>${Number(item.discount || 0) ? money(item.discount) : "None"}</strong></div><div class="detail-field"><label>Allocated tax</label><strong>${money(item.allocatedTax)}</strong></div><div class="detail-field"><label>Receipt date</label><strong>${shortDate(item.receipt.date)}</strong></div></div><div class="drawer-actions"><button class="primary-button" id="open-item-pdf" ${item.receipt.hasDocument === false ? "disabled" : ""}>Open Receipt</button><button class="secondary-button" id="open-item-folder-button" ${item.receipt.hasDocument === false ? "disabled" : ""}>Open Folder</button>${receiptCartAction}<button class="secondary-button" id="find-product-details-button">Find Product Details</button>${costcoLinkAction}</div><div class="drawer-section"><h3>Item position</h3><div class="detail-grid"><div class="detail-field"><label>Purchases</label><strong>${money(boughtTotal)}</strong></div><div class="detail-field"><label>Refunds</label><strong>${money(refundedTotal)}</strong></div><div class="detail-field"><label>Net position</label><strong>${money(lifetimeNet)}</strong></div><div class="detail-field"><label>Events</label><strong>${matches.length}</strong></div></div></div><div class="drawer-section"><h3>Purchase history · ${matches.length} events</h3>${matches.map(match => `<div class="drawer-receipt"><div><strong><span class="event-label ${eventClass(match)}">${eventLabel(match)}</span> · ${shortDate(match.receipt.date)}</strong><small>${escapeHtml(match.receipt.store || "Costco warehouse")} · ${adjustmentText(match) || "No adjustment"}${linkedHistoryText(match) ? ` · ${escapeHtml(linkedHistoryText(match))}` : ""} · ${money(match.allocatedTax)} tax allocated</small></div><strong>${money(match.total)}</strong></div>`).join("")}</div>`);
   $("#open-item-pdf")?.addEventListener("click", () => openReceiptPdf(item.receipt));
   $("#open-item-folder-button")?.addEventListener("click", () => openReceiptFolder(item.receipt));
   $("#add-item-receipt-cart")?.addEventListener("click", () => { toggleReceiptCart(item.receipt.id); openItem(item.id, item.receipt.id, true); });
@@ -918,12 +961,22 @@ $("#drawer-backdrop").addEventListener("click", closeDrawer);
 $("#top-cart-button").addEventListener("click", openReceiptCart);
 document.addEventListener("keydown", event => { if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") { event.preventDefault(); $("#search-input").focus(); } if (event.key === "Escape") closeDrawer(); });
 
+window.receiptDesktop?.onProductSearchReady?.(() => {
+  if (!enrichmentPausedForVerification && !allItems().some(item => item.product?.lookupStatus === "verification")) return;
+  enrichmentPausedForVerification = false;
+  allItems().forEach(item => { if (item.product?.lookupStatus === "verification") item.product.lookupStatus = "pending"; });
+  queueProductEnrichment(allItems());
+});
+
 window.receiptDesktop?.onProductMetadataSaved?.(({ itemNumber, product }) => {
+  enrichmentPausedForVerification = false;
+  allItems().forEach(item => { if (item.product?.lookupStatus === "verification") item.product.lookupStatus = "pending"; });
   if (!itemNumber || !product) return;
   applyProductToState(itemNumber, product);
   updateSuggestedProductCells(itemNumber);
   if (state.selectedItem?.itemNumber === String(itemNumber)) openItem(state.selectedItem.itemId, state.selectedItem.receiptId, true);
   toast(`Saved product details for ${product.canonicalName || `item ${itemNumber}`}.`);
+  queueProductEnrichment(allItems());
 });
 
 window.receiptDesktop?.onReceiptSyncProgress?.(payload => {

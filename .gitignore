@@ -33,3 +33,7 @@ raw-receipts/
 .DS_Store
 *.log
 *.pid
+
+# Local-only: personal receipt reports and machine-specific launchers
+reports/
+.local-launchers/

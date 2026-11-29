@@ -6,7 +6,7 @@ The app runs in its own desktop window. Receipt PDFs, parsed items, product meta
 
 ## What it does
 
-- Keeps original imported PDFs and generated digital-receipt archive PDFs together in one local library.
+- Keeps original imported PDFs and Costco printable e-copy PDFs together in one local library.
 - Makes the Item Library the home screen, searchable by item number, product name, warehouse, or receipt detail.
 - Shows purchase, discount, adjustment, and refund events separately so repeated purchases and later returns remain understandable.
 - Tracks quantity, gross price, line discount, allocated tax, and final paid or refunded amount for every item event.
@@ -14,7 +14,7 @@ The app runs in its own desktop window. Receipt PDFs, parsed items, product meta
 - Provides sortable, Excel-style filters for both the Item Library and Receipt Library; newest receipts load first.
 - Opens the relevant PDF or its containing Finder folder directly from an item or receipt.
 - Syncs digital warehouse receipts from authenticated Costco Canada and Costco United States account pages.
-- Suggests product names, images, and Costco links using a native mini browser while preserving the original receipt name.
+- Looks up product names by exact item number while preserving receipt names. Costco listings and CocoEast/CocoWest references are labelled separately. If Google requests verification, open Find Product Details to continue; searches resume after verification.
 - Checks recent purchases against current public sale listings and prepares likely price-match receipts.
 - Bundles selected receipts into a ZIP, copies them to a folder, or opens the native macOS Share menu.
 
@@ -46,13 +46,15 @@ Open **Receipts**, select **Import PDF**, and choose one or more Costco PDFs. Te
 4. Select **Sync all receipts**.
 5. Select **Done** when the toolbar confirms the library is current.
 
-The Costco session stays in the app's local macOS application-data folder. The app reads digital warehouse receipts available to the signed-in account, stores raw transaction records locally, and creates archive PDFs. It does not put a Costco password or copied authentication token into the receipt index.
+The Costco session stays in the app's local macOS application-data folder. The app reads digital warehouse receipts available to the signed-in account, stores raw transaction records locally, and saves PDFs using Costco’s own receipt display and print layout. It loads Costco’s receipt application once per sync and renders the bulk-fetched transactions without opening each receipt page. Saved originals open offline, and later syncs skip existing originals. Older generated copies are replaced on the next sync and retained in a hidden backup folder. It does not put a Costco password or copied authentication token into the receipt index.
 
 When a manually imported transaction already exists, sync enriches that record while preserving the original PDF. Canada and U.S. histories, currencies, deal sources, and sync status remain distinct.
 
 ### Find product details
 
-Open an item and select **Find Product Details**. A native mini browser searches Google for the item and saves the first country-appropriate Costco result as a suggestion. Opening the result lets the app read any product metadata exposed by Costco, including the full name, image, brand, and canonical URL.
+Canadian items automatically query Costco Canada's storefront search by receipt item number. Only an exact item-number match is saved, with its name, image and product link. Results are cached locally; missing items are retried after seven days. This covers the current online catalogue, not every warehouse item or a complete historical catalogue. No paid scraping service is required. The undocumented storefront service may change or rate-limit requests.
+
+For unmatched items, open an item and select **Find Product Details** to search manually in the native mini browser. US automatic lookup continues to use Google.
 
 Costco frequently removes warehouse-only or discontinued product pages. A Google result can also be wrong, so suggested metadata appears beside—not instead of—the immutable receipt name.
 
