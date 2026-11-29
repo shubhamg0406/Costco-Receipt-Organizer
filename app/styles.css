@@ -20,7 +20,7 @@ button { cursor: pointer; }
 .app-shell { display: flex; height: 100vh; min-height: 0; overflow: hidden; }
 .sidebar { width: 248px; height: 100vh; flex: 0 0 248px; overflow: hidden; background: var(--sidebar); border-right: 1px solid var(--line); padding: 26px 16px 18px; display: flex; flex-direction: column; }
 .brand-lockup { display: flex; align-items: center; gap: 11px; padding: 0 12px 35px; }
-.brand-mark { width: 31px; height: 31px; border-radius: 10px; display: grid; place-items: center; background: var(--accent); color: white; font-weight: 800; font-size: 17px; box-shadow: inset 0 -2px 0 rgba(0,0,0,.12); }
+.brand-mark { width: 36px; height: 36px; display: block; object-fit: contain; flex-shrink: 0; }
 .brand-name { font-weight: 750; letter-spacing: -.02em; font-size: 14px; line-height: 1.1; white-space: nowrap; }
 .brand-subtitle { color: var(--muted); font-size: 11px; margin-top: 2px; }
 .primary-nav { display: grid; gap: 5px; }
