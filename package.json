@@ -21,10 +21,13 @@
     "start": "node server.js",
     "parse": "node index.js",
     "electron": "electron .",
-    "test": "node test/digital-receipt-importer.test.js && node test/receipt-history.test.js && node test/deal-scanner.test.js && node test/costco-sync.test.js && node test/user-data.test.js",
+    "test": "node test/digital-receipt-importer.test.js && node test/receipt-history.test.js && node test/deal-scanner.test.js && node test/costco-sync.test.js && node test/user-data.test.js && node test/window-messaging.test.js && node test/product-lookup.test.js && node test/background-product-lookup.test.js && node test/costco-product-search.test.js",
+    "test:window-close": "electron test/window-close-smoke.js",
+    "test:login": "electron test/login-popup-smoke.js",
     "test:ui": "electron test/ui-smoke.js",
     "test:native": "electron test/native-smoke.js",
-    "dist": "electron-builder --mac dmg"
+    "dist": "electron-builder --mac dmg",
+    "test:archive": "node test/original-receipt-archive.test.js"
   },
   "dependencies": {
     "chalk": "^4.1.2",
@@ -54,6 +57,7 @@
       "node_modules/**/*"
     ],
     "mac": {
+      "icon": "build/icon.icns",
       "target": [
         "dmg"
       ],

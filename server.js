@@ -14,6 +14,7 @@ const {
 } = require("./src/DigitalReceiptImporter");
 const { buildPriceMatches, scanDeals } = require("./src/DealScanner");
 const { normalizeHistoryName, reconcileHistory } = require("./src/ReceiptHistory");
+const { findCanadianProduct } = require("./src/CostcoProductSearch");
 const SCHEMA_VERSION = 14;
 
 console.debug = function() {};
@@ -507,22 +508,30 @@ async function findCostcoProduct(item, receipt) {
   const itemNumber = String(item.itemNumber || "").trim();
   const name = String(item.name || "").trim();
   const domain = costcoDomainForReceipt(receipt);
+  if (domain.toLowerCase() === "costco.ca") return findCanadianProduct(itemNumber);
   const queries = itemNumber
-    ? [`${domain} Item ${itemNumber} ${name}`]
+    ? [`site:${domain.toLowerCase()} "${itemNumber}"`, `${domain} Item ${itemNumber} ${name}`]
     : [`${domain} ${name}`];
+  let lookupError;
+  let completedSearch = false;
   for (const query of queries) {
     try {
-      const result = firstCostcoSearchResult(await fetchSearchRss(query), domain);
-      if (result) return { ...result, query, domain };
+      const xml = await fetchSearchRss(query);
+      if (!/<rss[\s>]/i.test(xml)) throw new Error("Search service returned an unreadable response.");
+      completedSearch = true;
+      const result = firstCostcoSearchResult(xml, domain);
+      if (result && (!itemNumber || new RegExp(`(^|[^0-9])${itemNumber.replace(/[^0-9]/g, "")}([^0-9]|$)`).test(`${result.title} ${result.link} ${result.description}`))) return { ...result, query, domain };
     } catch (error) {
+      lookupError = error;
       console.warn("Automatic product lookup failed:", error.message);
     }
   }
+  if (!completedSearch && lookupError) throw lookupError;
   return null;
 }
 
 function receiptFilePath(receipt) {
-  if (!receipt?.storedName) return null;
+  if (!receipt?.storedName || receipt.source?.generatedPdf) return null;
   const filePath = path.join(RECEIPTS_DIR, path.basename(receipt.storedName));
   return fs.existsSync(filePath) ? filePath : null;
 }
@@ -554,14 +563,15 @@ function saveDigitalReceipt(index, raw, market) {
       id: existing.id,
       fileName: existingPdf ? existing.fileName : candidate.fileName,
       hash: existingPdf ? existing.hash : candidate.hash,
-      storedName: existingPdf ? existing.storedName : undefined,
+      storedName: existing.storedName,
       importedAt: existing.importedAt || candidate.importedAt,
       extractionMethod: existingPdf && !generatedPdf
         ? "Costco digital receipt + original PDF"
         : candidate.extractionMethod,
       source: {
+        ...existing.source,
         ...candidate.source,
-        type: existingPdf && !generatedPdf ? "manual+costco-digital" : "costco-digital",
+        type: existingPdf && !generatedPdf && existing.source?.documentSource !== "costco-print" ? "manual+costco-digital" : "costco-digital",
         generatedPdf: existingPdf ? generatedPdf : true,
         originalFileName: existingPdf && !generatedPdf ? existing.fileName : undefined
       }
@@ -581,7 +591,7 @@ function saveDigitalReceipt(index, raw, market) {
   };
   reconcileHistory(index.receipts);
   ensureProductCatalog(index);
-  const needsPdf = !receiptFilePath(receipt);
+  const needsPdf = !receiptFilePath(receipt) || Boolean(receipt.source?.generatedPdf);
   return { receipt, action, needsPdf };
 }
 
@@ -633,13 +643,23 @@ const server = http.createServer(async (req, res) => {
       const id = decodeURIComponent(syncPdfMatch[1]);
       const receipt = index.receipts.find(candidate => candidate.id === id);
       if (!receipt) return json(res, 404, { error: "Receipt not found." });
+      if (req.headers["x-receipt-document-source"] !== "costco-print") return json(res, 400, { error: "An original Costco print document is required." });
+      if (receiptFilePath(receipt)) return json(res, 200, { receipt: publicReceipt(receipt, index), skipped: true });
       const buffer = await bodyBuffer(req);
-      if (buffer.slice(0, 4).toString("ascii") !== "%PDF") return json(res, 400, { error: "The generated receipt document is not a PDF." });
+      if (buffer.slice(0, 4).toString("ascii") !== "%PDF") return json(res, 400, { error: "The Costco receipt document is not a PDF." });
       const storedName = `${id}.pdf`;
-      fs.writeFileSync(path.join(RECEIPTS_DIR, storedName), buffer);
+      const destination = path.join(RECEIPTS_DIR, storedName);
+      const temporary = `${destination}.${crypto.randomUUID()}.tmp`;
+      fs.writeFileSync(temporary, buffer);
+      if (receipt.source?.generatedPdf && fs.existsSync(destination)) {
+        const legacyDirectory = path.join(RECEIPTS_DIR, ".legacy-generated");
+        fs.mkdirSync(legacyDirectory, { recursive: true });
+        fs.copyFileSync(destination, path.join(legacyDirectory, storedName));
+      }
+      fs.renameSync(temporary, destination);
       receipt.storedName = storedName;
       receipt.hash = crypto.createHash("sha256").update(buffer).digest("hex");
-      receipt.source = { ...(receipt.source || {}), generatedPdf: true, pdfGeneratedAt: new Date().toISOString() };
+      receipt.source = { ...(receipt.source || {}), generatedPdf: false, documentSource: "costco-print", pdfSavedAt: new Date().toISOString() };
       writeIndex(index);
       return json(res, 200, { receipt: publicReceipt(receipt, index) });
     }
@@ -723,9 +743,18 @@ const server = http.createServer(async (req, res) => {
       }
       sourceItem ||= { itemNumber: key, name: key };
       const existing = index.products[key] || { key, itemNumber: key, canonicalName: sourceItem.name, brand: "", category: "", imageUrl: "", productUrl: "", source: "Receipt name" };
-      const result = await findCostcoProduct(sourceItem, sourceReceipt);
+      let result;
+      try { result = await findCostcoProduct(sourceItem, sourceReceipt); }
+      catch (error) {
+        existing.lookupStatus = "error";
+        existing.lookupAttemptedAt = new Date().toISOString();
+        index.products[key] = existing;
+        writeIndex(index);
+        return json(res, 503, { error: "Product search is temporarily unavailable. Try again.", product: existing });
+      }
       if (!result) {
         existing.lookupStatus = "not-found";
+        existing.lookupVersion = "5";
         existing.lookupAttemptedAt = new Date().toISOString();
         index.products[key] = existing;
         writeIndex(index);
@@ -734,7 +763,9 @@ const server = http.createServer(async (req, res) => {
       const canonicalName = result.title.replace(/\s*(?:[-|]\s*)?Costco\s*$/i, "").trim();
       existing.canonicalName = canonicalName || existing.canonicalName || sourceItem.name;
       existing.productUrl = result.link;
-      existing.source = "Automatic Costco search match";
+      existing.imageUrl = result.imageUrl || existing.imageUrl;
+      existing.source = result.source || "Automatic Costco search match";
+      existing.lookupVersion = "5";
       existing.enrichmentStatus = "enriched";
       existing.autoMatched = true;
       existing.matchQuery = result.query;
@@ -752,7 +783,7 @@ const server = http.createServer(async (req, res) => {
       const key = decodeURIComponent(productMatch[1]);
       const updates = JSON.parse((await bodyBuffer(req)).toString("utf8") || "{}");
       const existing = index.products[key] || { key, itemNumber: key, canonicalName: "", brand: "", category: "", imageUrl: "", productUrl: "", source: "Manual" };
-      const allowed = ["canonicalName", "brand", "category", "imageUrl", "productUrl", "source", "matchQuery", "costcoDomain", "lookupStatus", "lookupAttemptedAt"];
+      const allowed = ["canonicalName", "brand", "category", "imageUrl", "productUrl", "source", "matchQuery", "costcoDomain", "lookupStatus", "lookupAttemptedAt", "lookupVersion", "metadataAttemptedAt"];
       allowed.forEach(field => { if (updates[field] !== undefined) existing[field] = String(updates[field] || "").trim(); });
       if (updates.autoMatched !== undefined) existing.autoMatched = Boolean(updates.autoMatched);
       existing.enrichmentStatus = existing.source === "Receipt name" ? "needs-enrichment" : "enriched";
@@ -844,7 +875,7 @@ const server = http.createServer(async (req, res) => {
     const filePath = path.normalize(path.join(APP_DIR, requested));
     if (!filePath.startsWith(APP_DIR)) return json(res, 403, { error: "Forbidden" });
     const ext = path.extname(filePath);
-    const type = { ".html": "text/html", ".css": "text/css", ".js": "application/javascript", ".svg": "image/svg+xml" }[ext] || "application/octet-stream";
+    const type = { ".html": "text/html", ".css": "text/css", ".js": "application/javascript", ".svg": "image/svg+xml", ".png": "image/png" }[ext] || "application/octet-stream";
     if (!fs.existsSync(filePath)) return json(res, 404, { error: "Not found" });
     res.writeHead(200, { "Content-Type": type });
     return fs.createReadStream(filePath).pipe(res);

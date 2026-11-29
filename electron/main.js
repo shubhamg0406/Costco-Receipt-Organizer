@@ -6,12 +6,14 @@ const net = require("net");
 const os = require("os");
 const childProcess = require("child_process");
 const { hasReceiptLibrary, migrateLegacyUserData } = require("./user-data");
+const { sendToWindow } = require("./window-messaging");
+const { findCanadianProduct } = require("../src/CostcoProductSearch");
+const { createOriginalReceiptBrowser, captureOriginalReceiptHtml, printOriginalReceipt } = require("./costco-original-receipts");
 const {
   createPdfRenderer,
   fetchReceiptsFromPage,
   injectSyncToolbar,
   readCostcoIdentity,
-  renderReceiptPdf,
   syncDateRange
 } = require("./costco-sync");
 
@@ -26,7 +28,9 @@ let costcoSyncToolbar = {};
 let costcoSyncMarket = "CA";
 const PRODUCT_NAME = "Costco Receipt Organizer";
 const LEGACY_PRODUCT_NAME = "Receipt";
-const CHROME_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36";
+// Keep the browser identity consistent with the Chromium version actually running.
+const CHROME_USER_AGENT = `Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${process.versions.chrome} Safari/537.36`;
+app.userAgentFallback = CHROME_USER_AGENT;
 
 // Keep the library in a predictable, user-visible macOS application folder.
 // This is separate from the app bundle, so reinstalling the app does not erase receipts.
@@ -84,6 +88,7 @@ ipcMain.handle("open-receipt-folder", (_event, receiptId) => {
   const index = JSON.parse(fs.readFileSync(indexPath, "utf8"));
   const receipt = (index.receipts || []).find(item => item.id === receiptId);
   if (!receipt) throw new Error("Receipt not found.");
+  if (receipt.source?.generatedPdf) throw new Error("Sync again to save the original Costco receipt.");
   const filePath = path.join(localDataDirectory, "receipts", receipt.storedName || `${receipt.id}.pdf`);
   if (!fs.existsSync(filePath)) throw new Error("The original PDF is missing from the local library.");
   shell.showItemInFolder(filePath);
@@ -101,7 +106,7 @@ function selectedReceiptFiles(receiptIds) {
   const index = readLocalIndex();
   const files = [];
   for (const receipt of index.receipts || []) {
-    if (!selected.has(String(receipt.id))) continue;
+    if (!selected.has(String(receipt.id)) || receipt.source?.generatedPdf) continue;
     const filePath = path.join(localDataDirectory, "receipts", receipt.storedName || `${receipt.id}.pdf`);
     if (fs.existsSync(filePath)) files.push({ receipt, filePath });
   }
@@ -227,43 +232,7 @@ function productMetadataScript() {
   })()`;
 }
 
-function googleCostcoResultScript(domain) {
-  return `(() => {
-    const expectedDomain = ${JSON.stringify(String(domain || "Costco.ca").toLowerCase())};
-    const normalizeHref = rawHref => {
-      try {
-        const parsed = new URL(rawHref, location.href);
-        if (parsed.hostname.endsWith('google.com') && parsed.pathname === '/url') {
-          return parsed.searchParams.get('q') || parsed.searchParams.get('url') || '';
-        }
-        return parsed.href;
-      } catch { return ''; }
-    };
-    const nearbyImage = anchor => {
-      let node = anchor;
-      for (let depth = 0; node && depth < 6; depth += 1, node = node.parentElement) {
-        const image = [...node.querySelectorAll('img')].find(candidate => /^https?:/i.test(candidate.currentSrc || candidate.src || '') && candidate.width >= 60 && candidate.height >= 45);
-        if (image) return image.currentSrc || image.src || '';
-      }
-      return '';
-    };
-    for (const anchor of document.querySelectorAll('a[href]')) {
-      const url = normalizeHref(anchor.href);
-      if (!url) continue;
-      try {
-        const parsed = new URL(url);
-        const hostname = parsed.hostname.toLowerCase();
-        const domainMatches = hostname === expectedDomain || hostname.endsWith('.' + expectedDomain);
-        const excluded = parsed.pathname === '/' || /\\/(?:search|category|warehouse-locations?)(?:\\/|$)/i.test(parsed.pathname);
-        if (!domainMatches || excluded) continue;
-        const title = String(anchor.querySelector('h3')?.textContent || anchor.textContent || '').replace(/\\s+/g, ' ').trim();
-        if (!title) continue;
-        return { title, url: parsed.href, imageUrl: nearbyImage(anchor) };
-      } catch {}
-    }
-    return null;
-  })()`;
-}
+const { googleCostcoResultScript, productQuery } = require("./product-lookup");
 
 function productSearchUrl(query, includeBrowserMarker = false) {
   const configured = process.env.COSTCO_RECEIPT_ORGANIZER_PRODUCT_SEARCH_URL;
@@ -287,6 +256,7 @@ async function saveProductFromBrowser(item, metadata, query, domain) {
     matchQuery: query,
     costcoDomain: domain,
     lookupStatus: "matched",
+    lookupVersion: "4",
     lookupAttemptedAt: new Date().toISOString()
   };
   if (metadata.brand) updates.brand = metadata.brand;
@@ -342,7 +312,7 @@ ipcMain.handle("open-product-browser", async (event, item = {}) => {
   const itemNumber = String(item.itemNumber || "").replace(/\s+/g, " ").trim();
   const name = String(item.name || "").replace(/\s+/g, " ").trim();
   if (!itemNumber && !name) throw new Error("An item number or name is required.");
-  const query = `${domain} Item ${itemNumber} ${name}`.replace(/\s+/g, " ").trim();
+  const query = productQuery(domain, itemNumber, name);
   const searchUrl = productSearchUrl(query, true);
   const owner = BrowserWindow.fromWebContents(event.sender) || mainWindow;
   const browser = new BrowserWindow({
@@ -376,24 +346,30 @@ ipcMain.handle("open-product-browser", async (event, item = {}) => {
   browser.webContents.on("did-finish-load", async () => {
     const currentUrl = browser.webContents.getURL();
     if (!isCostcoProductUrl(currentUrl)) {
-      await injectProductBrowserToolbar(browser.webContents, query, "Finding the first Costco result…");
+      const searchText = await browser.webContents.executeJavaScript("document.body.innerText").catch(() => "");
+      if (/unusual traffic|verify you are|not a robot|before you continue to Google/i.test(searchText)) {
+        await injectProductBrowserToolbar(browser.webContents, query, "Complete Google's verification to continue", "error");
+        return;
+      }
+      if (/^https:\/\/www\.google\.com\/search/.test(currentUrl)) sendToWindow(owner, "product-search-ready", {});
+      await injectProductBrowserToolbar(browser.webContents, query, "Finding an exact item match…");
       try {
-        const result = await browser.webContents.executeJavaScript(googleCostcoResultScript(domain));
+        const result = await browser.webContents.executeJavaScript(googleCostcoResultScript(domain, itemNumber));
         if (result?.url && result.url !== savedGoogleResultUrl) {
           savedGoogleResultUrl = result.url;
           googleFallbackProduct = await saveProductFromBrowser({ ...item, itemNumber, name }, {
             title: result.title || name,
             imageUrl: result.imageUrl || "",
             canonicalUrl: result.url,
-            source: "In-app Google Costco match",
+            source: result.source || "In-app Google Costco match",
             autoMatched: true
           }, query, domain);
-          if (owner && !owner.isDestroyed()) owner.webContents.send("product-metadata-saved", { itemNumber, product: googleFallbackProduct });
-          await injectProductBrowserToolbar(browser.webContents, query, "Saved first Costco result · open it to verify", "success", true);
+          sendToWindow(owner, "product-metadata-saved", { itemNumber, product: googleFallbackProduct });
+          await injectProductBrowserToolbar(browser.webContents, query, "Saved exact item match · open it to verify", "success", true);
           return;
         }
       } catch {}
-      await injectProductBrowserToolbar(browser.webContents, query, googleFallbackProduct ? "First Costco result saved" : "Open a Costco result to save it", googleFallbackProduct ? "success" : "neutral", Boolean(googleFallbackProduct));
+      await injectProductBrowserToolbar(browser.webContents, query, googleFallbackProduct ? "Exact item match saved" : "Open a Costco result to save it", googleFallbackProduct ? "success" : "neutral", Boolean(googleFallbackProduct));
       return;
     }
     if (currentUrl === lastCapturedUrl) return;
@@ -404,7 +380,7 @@ ipcMain.handle("open-product-browser", async (event, item = {}) => {
       if (!metadata.title && !metadata.imageUrl) throw new Error("This page did not expose product details.");
       metadata.canonicalUrl ||= currentUrl;
       const product = await saveProductFromBrowser({ ...item, itemNumber, name }, metadata, query, domain);
-      if (owner && !owner.isDestroyed()) owner.webContents.send("product-metadata-saved", { itemNumber, product });
+      sendToWindow(owner, "product-metadata-saved", { itemNumber, product });
       await injectProductBrowserToolbar(browser.webContents, query, `Saved to ${PRODUCT_NAME}`, "success", true);
     } catch (error) {
       lastCapturedUrl = "";
@@ -441,35 +417,50 @@ ipcMain.handle("open-product-browser", async (event, item = {}) => {
   return { ok: true, query };
 });
 
-ipcMain.handle("find-costco-product", async (_event, item = {}) => {
+let productLookupWindow;
+let productLookupQueue = Promise.resolve();
+
+async function findCostcoProductAutomatically(item = {}) {
   const domain = normalizeCostcoDomain(item.domain);
-  const itemNumber = String(item.itemNumber || "").replace(/\s+/g, " ").trim();
-  const name = String(item.name || "").replace(/\s+/g, " ").trim();
+  const itemNumber = String(item.itemNumber || "").trim();
+  const name = String(item.name || "").trim();
   if (!itemNumber && !name) throw new Error("An item number or name is required.");
-
-  const query = `${domain} Item ${itemNumber} ${name}`.replace(/\s+/g, " ").trim();
-  const searchUrl = productSearchUrl(query);
-  const inspector = new BrowserWindow({
-    width: 1200,
-    height: 900,
-    show: false,
-    webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
-  });
-  inspector.webContents.setUserAgent(CHROME_USER_AGENT);
-
+  if (domain.toLowerCase() === "costco.ca") return findCanadianProduct(itemNumber);
+  const query = productQuery(domain, itemNumber, name);
+  if (!productLookupWindow || productLookupWindow.isDestroyed()) {
+    productLookupWindow = new BrowserWindow({ width: 1200, height: 900, show: false,
+      webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true } });
+    productLookupWindow.webContents.setUserAgent(CHROME_USER_AGENT);
+  }
+  const inspector = productLookupWindow;
+  let timer;
   try {
     await Promise.race([
-      inspector.loadURL(searchUrl).catch(error => {
-        if (error?.code !== "ERR_ABORTED") throw error;
-      }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("Product search timed out.")), 20000))
+      inspector.loadURL(productSearchUrl(query)).catch(error => { if (error.code !== "ERR_ABORTED") throw error; }),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("Product search timed out.")), 20000); })
     ]);
-    await new Promise(resolve => setTimeout(resolve, 1400));
-    const result = await inspector.webContents.executeJavaScript(googleCostcoResultScript(domain));
-    return result ? { ...result, query, domain } : null;
-  } finally {
-    if (!inspector.isDestroyed()) inspector.destroy();
-  }
+    const started = Date.now();
+    let settledAt;
+    while (Date.now() - started < 15000) {
+      const result = await inspector.webContents.executeJavaScript(googleCostcoResultScript(domain, itemNumber));
+      if (result) return { ...result, query, domain };
+      const page = await inspector.webContents.executeJavaScript(`({ text: document.body?.innerText || "", ready: document.readyState === "complete", results: Boolean(document.querySelector('#search h3, #rso h3, main h3')) })`);
+      if (/unusual traffic|verify you are|not a robot|before you continue to Google/i.test(page.text)) throw new Error("Google search needs verification. Use Find Product Details to continue.");
+      if (/did not match any documents|no results found/i.test(page.text)) return null;
+      if (page.ready && page.results && !inspector.webContents.isLoading()) {
+        settledAt ||= Date.now();
+        if (Date.now() - settledAt > 1500) return null;
+      }
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    throw new Error("Product search did not finish loading. Try again.");
+  } finally { clearTimeout(timer); }
+}
+
+ipcMain.handle("find-costco-product", (_event, item) => {
+  const task = productLookupQueue.then(() => findCostcoProductAutomatically(item));
+  productLookupQueue = task.catch(() => {});
+  return task;
 });
 
 ipcMain.handle("extract-product-metadata", async (_event, productUrl) => {
@@ -494,7 +485,7 @@ ipcMain.handle("extract-product-metadata", async (_event, productUrl) => {
 });
 
 function sendSyncProgress(payload) {
-  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send("receipt-sync-progress", payload);
+  sendToWindow(mainWindow, "receipt-sync-progress", payload);
 }
 
 async function setSyncToolbar(model) {
@@ -567,6 +558,8 @@ async function performCostcoSync() {
   costcoSyncRunning = true;
   const market = costcoSyncMarket;
   let renderer;
+  let originalBrowser;
+  let originalBrowserPromise;
   let identity = { email: "", membershipNumber: "", market };
   const summary = { total: 0, added: 0, updated: 0, merged: 0, failed: 0, lastError: null, market };
   try {
@@ -590,11 +583,22 @@ async function performCostcoSync() {
         });
         summary[result.action] = Number(summary[result.action] || 0) + 1;
         if (result.needsPdf) {
+          originalBrowserPromise ||= createOriginalReceiptBrowser(costcoSyncWindow.webContents);
+          originalBrowser ||= await originalBrowserPromise;
           renderer ||= await createPdfRenderer();
-          const pdfBuffer = await renderReceiptPdf(renderer, raw);
+          let pdfBuffer;
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            try {
+              const originalHtml = await captureOriginalReceiptHtml(originalBrowser.webContents, raw);
+              pdfBuffer = await printOriginalReceipt(renderer, originalHtml);
+              break;
+            } catch (error) {
+              if (attempt === 1) throw error;
+            }
+          }
           await localApi(`/api/sync/costco-receipt/${encodeURIComponent(result.receipt.id)}/pdf`, {
             method: "PUT",
-            headers: { "Content-Type": "application/pdf" },
+            headers: { "Content-Type": "application/pdf", "X-Receipt-Document-Source": "costco-print" },
             body: pdfBuffer
           });
         }
@@ -616,7 +620,7 @@ async function performCostcoSync() {
     const message = summary.failed
       ? `${summary.total - summary.failed} receipts saved; ${summary.failed} need another try`
       : `${summary.total} receipts are now in ${PRODUCT_NAME}`;
-    await setSyncToolbar({ status: `${message}. Sync is up to date; choose Done to close.`, statusKind: summary.failed ? "error" : "success", disabled: false, progress: 100, market, accountLabel: syncAccountLabel(identity), complete: true });
+    await setSyncToolbar({ status: `${message}. ${summary.failed ? "Sync again to retry missing originals." : "Choose Done to close."}`, statusKind: summary.failed ? "error" : "success", disabled: false, progress: 100, market, accountLabel: syncAccountLabel(identity), complete: true });
     sendSyncProgress({ phase: "complete", current: summary.total, total: summary.total, market, identity, message, summary, sync: completed.sync });
   } catch (error) {
     summary.failed = Math.max(1, summary.failed);
@@ -631,6 +635,7 @@ async function performCostcoSync() {
     await setSyncToolbar({ status: error.message || "Costco Sync could not finish", statusKind: "error", disabled: false, market, accountLabel: syncAccountLabel(identity) });
     sendSyncProgress({ phase: "error", current: 0, total: summary.total, market, identity, message: error.message || "Costco Sync could not finish", summary });
   } finally {
+    if (originalBrowser && !originalBrowser.isDestroyed()) originalBrowser.destroy();
     if (renderer && !renderer.isDestroyed()) renderer.destroy();
     costcoSyncRunning = false;
   }
@@ -691,8 +696,14 @@ ipcMain.handle("open-costco-sync-browser", async (event, options = {}) => {
       interceptSync(null, url);
       return { action: "deny" };
     }
-    if (/^https?:\/\//i.test(url)) costcoSyncWindow.loadURL(url).catch(() => {});
-    return { action: "deny" };
+    // Preserve the opener, POST body and referrer used by authentication pop-ups.
+    // Replacing these with loadURL(url) turns form submissions into plain GETs.
+    return /^https?:\/\//i.test(url) || url === "about:blank"
+      ? { action: "allow", overrideBrowserWindowOptions: {
+          width: 1000, height: 800,
+          webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true }
+        } }
+      : { action: "deny" };
   });
   costcoSyncWindow.webContents.on("did-finish-load", () => {
     if (costcoSyncWindow && !costcoSyncWindow.isDestroyed()) injectSyncToolbar(costcoSyncWindow.webContents, costcoSyncToolbar);
@@ -755,6 +766,7 @@ async function createWindow() {
     show: false,
     backgroundColor: "#f7f8f5",
     title: PRODUCT_NAME,
+    icon: path.join(appSourceDirectory(), "app", "assets", "app-icon.png"),
     webPreferences: {
       contextIsolation: true,
       nodeIntegration: false,
@@ -785,7 +797,12 @@ if (hasAppLock) {
     mainWindow.focus();
   });
 
-  app.whenReady().then(() => createWindow()).catch(error => {
+  app.whenReady().then(() => {
+    if (process.platform === "darwin") {
+      app.dock.setIcon(path.join(appSourceDirectory(), "app", "assets", "app-icon.png"));
+    }
+    return createWindow();
+  }).catch(error => {
     console.error(error);
     app.quit();
   });
