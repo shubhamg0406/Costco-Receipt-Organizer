@@ -1,7 +1,7 @@
 {
   "name": "costco-receipt-organizer",
   "author": "shubhamg0406",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "private": true,
   "license": "UNLICENSED",
   "description": "A private, local-first Costco receipt organizer for macOS.",
@@ -21,7 +21,7 @@
     "start": "node server.js",
     "parse": "node index.js",
     "electron": "electron .",
-    "test": "node test/digital-receipt-importer.test.js && node test/receipt-history.test.js && node test/deal-scanner.test.js && node test/costco-sync.test.js && node test/user-data.test.js && node test/window-messaging.test.js && node test/product-lookup.test.js && node test/background-product-lookup.test.js && node test/costco-product-search.test.js",
+    "test": "node test/digital-receipt-importer.test.js && node test/receipt-history.test.js && node test/deal-scanner.test.js && node test/costco-sync.test.js && node test/user-data.test.js && node test/window-messaging.test.js && node test/product-lookup.test.js && node test/background-product-lookup.test.js && node test/costco-product-search.test.js && node test/receipt-bundle-names.test.js",
     "test:window-close": "electron test/window-close-smoke.js",
     "test:login": "electron test/login-popup-smoke.js",
     "test:ui": "electron test/ui-smoke.js",
