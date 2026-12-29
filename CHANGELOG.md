@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.2 — Unreleased
+## 1.3.2 — 2026-12-29
 
 - Savings, deposits and eco fees now appear on the item they belong to. The Item Library shows Price, Discount, Misc fee and Tax, which add up to Paid.
 - Tax is split using the rates and tax codes on the receipt, after savings, instead of evenly. Items that Costco taxed before savings are marked.
