@@ -266,7 +266,7 @@ async function injectSyncToolbar(contents, model = {}) {
       bar.append(market);
       const status = document.createElement('span');
       status.textContent = model.status + (model.accountLabel ? ' · ' + model.accountLabel : '');
-      status.style.cssText = 'min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:' + (model.statusKind === 'success' ? '#17654f' : model.statusKind === 'error' ? '#a4473e' : '#667873');
+      status.style.cssText = 'min-width:0;overflow:hidden;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:3;line-height:1.3;color:' + (model.statusKind === 'success' ? '#17654f' : model.statusKind === 'error' ? '#a4473e' : '#667873');
       bar.append(status);
       if (model.progress !== null) {
         const progress = document.createElement('progress');

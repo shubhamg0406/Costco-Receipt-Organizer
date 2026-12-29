@@ -9,7 +9,7 @@ The app runs in its own desktop window. Receipt PDFs, parsed items, product meta
 - Keeps original imported PDFs and Costco printable e-copy PDFs together in one local library.
 - Makes the Item Library the home screen, searchable by item number, product name, warehouse, or receipt detail.
 - Shows purchase, discount, adjustment, and refund events separately so repeated purchases and later returns remain understandable.
-- Tracks quantity, gross price, line discount, allocated tax, and final paid or refunded amount for every item event.
+- Shows price, allocated tax, discount, misc fee (deposits and eco fees), and the resulting paid or refunded amount for every item event.
 - Allocates receipt-level tax across eligible item lines while reconciling back to the printed receipt total.
 - Provides sortable, Excel-style filters for both the Item Library and Receipt Library; newest receipts load first.
 - Opens the relevant PDF or its containing Finder folder directly from an item or receipt.

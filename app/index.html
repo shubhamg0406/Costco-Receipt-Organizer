@@ -58,6 +58,15 @@
 
     <div class="drawer-backdrop" id="drawer-backdrop"></div>
     <aside class="detail-drawer" id="detail-drawer" aria-hidden="true"></aside>
+    <dialog class="country-setup" id="country-setup" aria-labelledby="country-setup-title">
+      <h2 id="country-setup-title">Where is your Costco membership from?</h2>
+      <p>This sets the Costco site you sign in to, your currency, and where sale prices come from.</p>
+      <div class="country-setup-options">
+        <button type="button" class="secondary-button" data-setup-market="CA"><strong>Canada</strong><small>Costco.ca, CAD</small></button>
+        <button type="button" class="secondary-button" data-setup-market="US"><strong>United States</strong><small>Costco.com, USD</small></button>
+      </div>
+      <p class="country-setup-note">Shop in both countries? One sync can bring in purchases from both. Switch Market at the top to see each.</p>
+    </dialog>
     <div class="toast" id="toast"></div>
     <script src="/app.js"></script>
   </body>
