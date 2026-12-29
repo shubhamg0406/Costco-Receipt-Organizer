@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.3.3 — Unreleased
+
+- Updated Electron to 42 and the build tools to clear known security issues.
+
 ## 1.3.2 — 2026-12-29
 
 - Savings, deposits and eco fees now appear on the item they belong to. The Item Library shows Price, Discount, Misc fee and Tax, which add up to Paid.
