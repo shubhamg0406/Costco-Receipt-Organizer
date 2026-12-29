@@ -272,7 +272,8 @@ function buildPriceMatches(receipts = [], deals = [], options = {}) {
       const purchasedQuantity = Math.max(1, Number(item.quantity || 1));
       const quantity = Math.max(0, Number(item.remainingQuantity ?? purchasedQuantity));
       if (quantity <= 0) continue;
-      const paidPerUnit = roundMoney(Number(item.amount || 0) / purchasedQuantity);
+      // Compare shelf prices: savings count, but deposits and eco fees do not.
+      const paidPerUnit = roundMoney((Number(item.amount || 0) - Number(item.fees || 0)) / purchasedQuantity);
       if (Number(item.discount || 0) < 0) {
         alreadySaved.push({ receiptId: receipt.id, itemId: item.id, itemNumber: item.itemNumber, name: item.name, date: receipt.date, saved: roundMoney((Math.abs(item.discount) / purchasedQuantity) * quantity), quantity });
       }
