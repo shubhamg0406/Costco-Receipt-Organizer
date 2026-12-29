@@ -52,6 +52,9 @@ const queuedProducts = new Set();
 let enrichmentWorkerRunning = false;
 let activeEnrichmentItem = "";
 let enrichmentPausedForVerification = false;
+let lookupPausedUntil = 0;
+const LOOKUP_PAUSE = 6 * 60 * 60 * 1000;
+const LOOKUP_SPACING = 2000;
 
 async function loadReceipts() {
   try {
@@ -61,6 +64,7 @@ async function loadReceipts() {
     state.receipts = data.receipts || [];
     state.market = settings?.market === "US" ? "US" : "CA";
     activeCurrency = state.market === "US" ? "USD" : "CAD";
+    lookupPausedUntil = Number(settings?.productLookupPausedUntil || 0);
     state.usingDemo = state.receipts.length === 0;
     if (state.usingDemo && settings && !settings.setupComplete) showCountrySetup();
   } catch {
@@ -233,6 +237,7 @@ function enrichmentLabel(item) {
 function enrichmentDescription(item) {
   if (item.product?.autoMatched) return `Matched by exact item number from ${item.product.source || "a product listing"}. The original receipt name remains visible beside the suggestion.`;
   if (item.product?.lookupStatus === "verification" || enrichmentPausedForVerification) return "Google needs human verification. Select Find Product Details to continue, then the remaining searches can resume.";
+  if (!item.product?.productUrl && Date.now() < lookupPausedUntil) return "Costco is refusing product searches for now, so automatic lookups are paused for a few hours. Use Find Product Details to search yourself.";
   if (item.product?.lookupStatus === "error") return "Product search is temporarily unavailable. Use Find Product Details to retry.";
   if (item.product?.lookupStatus === "not-found") return `No automatic match was found. Use Find Product Details, open a Costco result in the mini browser, and ${PRODUCT_NAME} will save it.`;
   return item.product?.enrichmentStatus === "enriched"
@@ -250,6 +255,7 @@ function suggestedProductMarkup(item) {
   const product = item.product || {};
   const matched = Boolean(product.productUrl);
   const status = matched ? (product.autoMatched ? (product.source?.includes("exact item number") ? "Exact item · " + product.source.split(" · ")[0] : "Auto-matched") : "Matched")
+    : Date.now() < lookupPausedUntil ? "Costco lookups paused"
     : product.lookupStatus === "verification" || enrichmentPausedForVerification ? "Search needs verification"
     : activeEnrichmentItem === String(item.itemNumber) ? "Searching…"
     : queuedProducts.has(String(item.itemNumber)) ? "Waiting to search"
@@ -416,6 +422,16 @@ async function runEnrichmentQueue() {
         openItem(state.selectedItem.itemId, state.selectedItem.receiptId, true);
       }
     } catch (error) {
+      // Costco refuses further searches after too many; stop instead of retrying every item.
+      if (/unavailable \((?:403|429)\)/.test(error.message || "")) {
+        lookupPausedUntil = Date.now() + LOOKUP_PAUSE;
+        enrichmentQueue.length = 0;
+        queuedProducts.clear();
+        activeEnrichmentItem = "";
+        await fetch("/api/settings", { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ productLookupPausedUntil: lookupPausedUntil }) }).catch(() => {});
+        $$('[data-suggested-product]').forEach(cell => updateSuggestedProductCells(cell.dataset.suggestedProduct));
+        break;
+      }
       const verification = /verification|not a robot|unusual traffic/i.test(error.message || "");
       const updates = { lookupStatus: verification ? "verification" : "error", lookupAttemptedAt: new Date().toISOString(), lookupVersion: "4" };
       applyProductToState(item.itemNumber, { ...(item.product || {}), ...updates });
@@ -430,12 +446,13 @@ async function runEnrichmentQueue() {
     queuedProducts.delete(String(item.itemNumber || ""));
     activeEnrichmentItem = "";
     updateSuggestedProductCells(item.itemNumber);
-    await new Promise(resolve => setTimeout(resolve, 300));
+    await new Promise(resolve => setTimeout(resolve, LOOKUP_SPACING));
   }
   enrichmentWorkerRunning = false;
 }
 
 function queueProductEnrichment(items, prioritize = false) {
+  if (Date.now() < lookupPausedUntil) return;
   for (const item of items) {
     const key = String(item.itemNumber || "");
     if (!key || (!prioritize && !shouldEnrichProduct(item))) continue;
@@ -688,6 +705,10 @@ async function scanCurrentDeals(showFeedback = true) {
     if (state.market !== market) return;
     state.deals = data.deals || [];
     state.dealScan = data.scan || state.dealScan;
+    for (const product of data.products || []) {
+      applyProductToState(product.itemNumber, product);
+      updateSuggestedProductCells(product.itemNumber);
+    }
     const matchResponse = await fetch(`/api/price-matches?days=30&market=${market}`);
     state.priceMatches = { ...state.priceMatches, ...(await matchResponse.json()) };
     if (showFeedback) toast(`${state.priceMatches.matches.length} possible price adjustment${state.priceMatches.matches.length === 1 ? "" : "s"} found.`);

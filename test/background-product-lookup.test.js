@@ -9,6 +9,7 @@ const context = {
   state: { usingDemo: false, selectedItem: null },
   queuedProducts: new Set(), enrichmentQueue: [], enrichmentWorkerRunning: false,
   activeEnrichmentItem: '', enrichmentPausedForVerification: false,
+  lookupPausedUntil: 0, LOOKUP_PAUSE: 60000, LOOKUP_SPACING: 0,
   allItems: () => items, $$: () => [], costcoDomainForItem: () => 'Costco.ca',
   setTimeout: resolve => queueMicrotask(resolve),
   window: { receiptDesktop: { findCostcoProduct: async item => { searches.push(item.itemNumber); return { url: `https://www.costco.ca/p/-/product/${item.itemNumber}` }; } } },
@@ -27,5 +28,17 @@ vm.runInContext(source.slice(source.indexOf('async function enrichProduct('), so
   assert.equal(details.length, 30, 'Background work must fetch details, including saved links with missing images');
   assert(items.every(item => item.product.imageUrl), 'All rows, including rows beyond the first 20, must finish');
   assert.equal(context.queuedProducts.size, 0);
+
+  // One refusal from Costco stops the queue and is remembered; nothing else is requested.
+  let refused = 0, savedPause;
+  items.forEach(item => { item.product = null; });
+  context.window.receiptDesktop.findCostcoProduct = async () => { refused += 1; throw new Error('Costco Canada search unavailable (403).'); };
+  context.fetch = async (url, options) => { savedPause = JSON.parse(options.body).productLookupPausedUntil; return { json: async () => ({}) }; };
+  vm.runInContext('queueProductEnrichment(allItems())', context);
+  for (let count = 0; context.enrichmentWorkerRunning && count < 100; count++) await new Promise(resolve => setImmediate(resolve));
+  vm.runInContext('queueProductEnrichment(allItems())', context);
+  assert.equal(refused, 1);
+  assert(savedPause > Date.now());
+  assert.equal(context.enrichmentQueue.length, 0);
   console.log('Background product lookup tests passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

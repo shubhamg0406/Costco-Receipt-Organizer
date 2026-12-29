@@ -6,6 +6,8 @@
 - Tax is split using the rates and tax codes on the receipt, after savings, instead of evenly. Items that Costco taxed before savings are marked.
 - Fixed coupons being counted twice, attached to the wrong item, or listed as returns.
 - Price Match now takes savings into account and ignores deposits and eco fees.
+- Product names and photos are filled in from sale listings when the item number matches exactly.
+- Automatic product lookups are slower and pause for six hours when Costco refuses them, instead of retrying every item.
 - Asks on first launch whether your membership is from Canada or the United States.
 - Purchases made in the U.S. are now shown in U.S. dollars when they come in through a Canadian sync.
 - Explains what to do when Costco cannot verify a membership in the selected country.
