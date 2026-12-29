@@ -1,4 +1,5 @@
 const crypto = require("crypto");
+const { foldLinkedLines } = require("./LinkedLines");
 
 const DIGITAL_SCHEMA_VERSION = "1.0.7";
 
@@ -96,7 +97,7 @@ function isTaxable(raw) {
   return true;
 }
 
-function couponTarget(coupon, items, itemBuckets, couponIndex) {
+function couponTarget(coupon, itemBuckets) {
   const identifiers = [coupon.associatedItemNumber, coupon.upcnumberCoupon]
     .map(value => String(value || "").replace(/^0+/, "").trim())
     .filter(Boolean);
@@ -104,19 +105,47 @@ function couponTarget(coupon, items, itemBuckets, couponIndex) {
     const bucket = itemBuckets.get(identifier);
     if (bucket?.length) return bucket[bucket.length - 1];
   }
-  return items[couponIndex] || [...items].reverse().find(item => item.eventType !== "adjustment") || null;
+  return null;
 }
 
-function allocateTax(items, receiptTax) {
-  const taxable = items.filter(item => item.eventType !== "adjustment" && item.taxable && item.amount !== 0);
-  const candidates = taxable.length ? taxable : items.filter(item => item.amount !== 0);
-  const base = candidates.reduce((sum, item) => sum + Math.abs(numberValue(item.amount)), 0);
-  let allocated = 0;
-  const last = items.reduce((position, item, index) => candidates.includes(item) ? index : position, -1);
+// Costco marks each item with the taxes that apply: "B" for both, "1" for the first
+// (PST) and "2" for the second (GST). The receipt lists the rate of each tax.
+function itemTaxRate(item, raw) {
+  if (!item.taxable) return 0;
+  const taxes = raw.subTaxes || {};
+  const first = numberValue(taxes.aTaxPercent);
+  const second = numberValue(taxes.bTaxPercent);
+  if (item.taxFlag === "1" && first) return first / 100;
+  if (item.taxFlag === "2" && second) return second / 100;
+  return (first + second + numberValue(taxes.cTaxPercent) + numberValue(taxes.dTaxPercent)) / 100;
+}
+
+function allocateTax(items, receiptTax, raw = {}) {
+  const sum = values => values.reduce((total, value) => total + value, 0);
+  const rates = items.map(item => itemTaxRate(item, raw));
+  const deposits = items.map(item => sum(item.adjustments.filter(entry => entry.type === "fee" && /DEPOSIT|CRV|REDEMP/i.test(entry.label)).map(entry => entry.amount)));
+  // Tax normally applies after savings. Costco occasionally charges it on the full price,
+  // so use whichever basis reproduces the tax actually printed on the receipt.
+  const bases = [
+    { name: "after-savings", amounts: items.map(item => item.amount) },
+    { name: "after-savings", amounts: items.map((item, index) => item.amount - deposits[index]) },
+    { name: "before-savings", amounts: items.map(item => item.amount - item.discount) }
+  ].map(basis => ({ ...basis, taxes: basis.amounts.map((amount, index) => amount * rates[index]) }));
+  const exact = bases.find(basis => sum(basis.taxes) && Math.abs(sum(basis.taxes) - receiptTax) <= 0.03);
+  let shares = (exact || bases[0]).taxes;
+  if (!sum(shares) || sum(shares) * receiptTax < 0) {
+    const taxable = items.map(item => item.eventType !== "adjustment" && item.taxable ? Math.abs(item.amount) : 0);
+    shares = sum(taxable) ? taxable : items.map(item => Math.abs(item.amount));
+  }
+  const scale = sum(shares) ? receiptTax / sum(shares) : 0;
   items.forEach((item, index) => {
-    const share = candidates.includes(item) && base ? Math.abs(numberValue(item.amount)) / base : 0;
-    item.allocatedTax = index === last ? roundMoney(receiptTax - allocated) : roundMoney(receiptTax * share);
-    allocated = roundMoney(allocated + item.allocatedTax);
+    item.allocatedTax = roundMoney(shares[index] * scale);
+    if (exact?.name === "before-savings" && item.discount && item.allocatedTax) item.taxedBeforeSavings = true;
+  });
+  // Put any leftover cent on the item with the most tax.
+  const largest = items.reduce((best, item) => !best || Math.abs(item.allocatedTax) > Math.abs(best.allocatedTax) ? item : best, null);
+  if (largest) largest.allocatedTax = roundMoney(largest.allocatedTax + receiptTax - sum(items.map(item => item.allocatedTax)));
+  items.forEach(item => {
     item.total = roundMoney(item.amount + item.allocatedTax);
     item.taxLabel = "Allocated from receipt tax";
   });
@@ -133,19 +162,48 @@ function finalizeItem(item) {
   return item;
 }
 
+// Some receipts list a coupon's lines twice. Drop the repeat only when doing so makes the
+// lines add up to what was charged.
+function withoutRepeatedCoupons(raw) {
+  const lines = Array.isArray(raw.itemArray) ? raw.itemArray : [];
+  const total = numberValue(raw.total, NaN);
+  if (!Number.isFinite(total)) return lines;
+  const sum = roundMoney(lines.filter(line => !truthyFlag(line.voidFlag)).reduce((value, line) => value + numberValue(line.amount), 0));
+  const excess = roundMoney(sum - (total - numberValue(raw.taxes)));
+  if (!excess) return lines;
+  const couponNumbers = new Set((raw.couponArray || []).map(coupon => String(coupon.couponNumber || "")).filter(Boolean));
+  for (const number of couponNumbers) {
+    const printed = lines.filter(line => String(line.itemNumber) === number);
+    const repeated = printed.slice(printed.length / 2);
+    const amounts = list => list.map(line => numberValue(line.amount)).join("|");
+    if (printed.length < 2 || printed.length % 2 || amounts(printed.slice(0, printed.length / 2)) !== amounts(repeated)) continue;
+    if (Math.abs(repeated.reduce((value, line) => value + numberValue(line.amount), 0) - excess) <= 0.02) {
+      return lines.filter(line => !repeated.includes(line));
+    }
+  }
+  return lines;
+}
+
 function convertDigitalReceipt(raw = {}) {
   const sourceKey = digitalReceiptKey(raw);
   const id = digitalReceiptId(raw);
   const receiptRefund = isReceiptRefund(raw);
-  const items = [];
+  let items = [];
   const itemBuckets = new Map();
-  const rawItems = Array.isArray(raw.itemArray) ? raw.itemArray : [];
+  const rawItems = withoutRepeatedCoupons(raw);
+  const coupons = Array.isArray(raw.couponArray) ? raw.couponArray : [];
+  // On most refunds Costco already signs each line, including savings being taken back.
+  const linesAreSigned = numberValue(raw.total) < 0 && rawItems.some(item => numberValue(item.amount) < 0);
 
   rawItems.forEach((rawItem, rawIndex) => {
     if (truthyFlag(rawItem.voidFlag)) return;
-    const itemRefund = receiptRefund || truthyFlag(rawItem.refundFlag) || numberValue(rawItem.amount) < 0;
+    // Costco keeps a line with no units and no charge when an item is cancelled at the till.
+    if (rawItem.amount === 0 && rawItem.unit === 0) return;
+    const itemRefund = linesAreSigned
+      ? numberValue(rawItem.amount) < 0
+      : receiptRefund || truthyFlag(rawItem.refundFlag) || numberValue(rawItem.amount) < 0;
     const unitPriceRaw = numberValue(rawItem.itemUnitPriceAmount, NaN);
-    let grossAmount = signedAmount(rawItem.amount, itemRefund, Number.isFinite(unitPriceRaw) ? unitPriceRaw : 0);
+    let grossAmount = signedAmount(rawItem.amount, linesAreSigned ? numberValue(rawItem.amount) < 0 : itemRefund, Number.isFinite(unitPriceRaw) ? unitPriceRaw : 0);
     const quantity = inferQuantity(rawItem, grossAmount, unitPriceRaw);
     if (!grossAmount && Number.isFinite(unitPriceRaw)) grossAmount = signedAmount(unitPriceRaw * quantity, itemRefund);
     const itemNumber = String(rawItem.itemNumber || rawItem.itemIdentifier || rawItem.itemUPCNumber || "").replace(/^0+/, "").trim();
@@ -166,6 +224,7 @@ function convertDigitalReceipt(raw = {}) {
       adjustmentTotal: 0,
       adjustments: [],
       taxable: isTaxable(rawItem),
+      taxFlag: String(rawItem.taxFlag ?? "").trim().toUpperCase(),
       eventType: itemRefund ? "refund" : "purchase",
       status: itemRefund ? "returned" : "active",
       sourceLine: "Costco digital receipt",
@@ -180,17 +239,21 @@ function convertDigitalReceipt(raw = {}) {
     }
   });
 
-  const coupons = Array.isArray(raw.couponArray) ? raw.couponArray : [];
-  coupons.forEach((coupon, couponIndex) => {
+  // Costco usually repeats each coupon as a receipt line; count those once, from the line.
+  const couponNumbers = new Set(coupons.map(coupon => String(coupon.couponNumber || "").replace(/^0+/, "").trim()).filter(Boolean));
+  const printedCoupons = new Set(items.map(item => item.itemNumber).filter(number => couponNumbers.has(number)));
+  items = foldLinkedLines(items, couponNumbers);
+  coupons.forEach(coupon => {
     if (truthyFlag(coupon.voidflagCoupon)) return;
-    const target = couponTarget(coupon, items, itemBuckets, couponIndex);
+    if (printedCoupons.has(String(coupon.couponNumber || "").replace(/^0+/, "").trim())) return;
+    const target = couponTarget(coupon, itemBuckets);
     const refundCoupon = receiptRefund || truthyFlag(coupon.refundflagCoupon) || target?.eventType === "refund";
     const rawAmount = numberValue(coupon.amountCoupon, numberValue(coupon.unitCoupon, 0));
     if (!rawAmount) return;
     const amount = refundCoupon ? Math.abs(rawAmount) : -Math.abs(rawAmount);
     const adjustment = {
       amount: roundMoney(amount),
-      type: refundCoupon ? "refund-adjustment" : "discount",
+      type: "discount",
       label: refundCoupon ? "Returned instant savings" : "Instant savings",
       couponNumber: String(coupon.couponNumber || "").trim(),
       associatedItemNumber: String(coupon.associatedItemNumber || "").trim(),
@@ -208,7 +271,7 @@ function convertDigitalReceipt(raw = {}) {
       quantity: 1,
       unitAmount: 0,
       grossAmount: 0,
-      amount: amount,
+      amount,
       adjustments: [adjustment],
       taxable: false,
       eventType: "adjustment",
@@ -224,7 +287,8 @@ function convertDigitalReceipt(raw = {}) {
   const tax = Number.isFinite(taxRaw) ? signedAmount(taxRaw, receiptRefund) : 0;
   const subtotal = Number.isFinite(subtotalRaw) ? signedAmount(subtotalRaw, receiptRefund) : roundMoney(total - tax);
   const itemSubtotal = roundMoney(items.reduce((sum, item) => sum + item.amount, 0));
-  const reconciliation = roundMoney(subtotal - itemSubtotal);
+  const expected = Number.isFinite(totalRaw) && Number.isFinite(taxRaw) ? roundMoney(total - tax) : subtotal;
+  const reconciliation = roundMoney(expected - itemSubtotal);
   if (Math.abs(reconciliation) >= 0.02) {
     items.push(finalizeItem({
       id: `${id}-${items.length}`,
@@ -242,7 +306,7 @@ function convertDigitalReceipt(raw = {}) {
     }));
   }
 
-  allocateTax(items, tax);
+  allocateTax(items, tax, raw);
   const warehouseNumber = String(raw.warehouseNumber || "").trim();
   const warehouseName = cleanText(raw.warehouseShortName, raw.warehouseName) || "Costco warehouse";
   const store = warehouseNumber && !warehouseName.includes(`#${warehouseNumber}`)
@@ -252,7 +316,8 @@ function convertDigitalReceipt(raw = {}) {
   const transactionNumber = String(raw.transactionNumber || raw.invoiceNumber || raw.transactionBarcode || "—").trim();
   const rawCountry = String(raw.warehouseCountry || "CA").trim().toUpperCase();
   const country = ["US", "USA", "UNITED STATES"].includes(rawCountry) ? "US" : "CA";
-  const currency = String(raw.currencyCode || (country === "US" ? "USD" : "CAD")).toUpperCase();
+  // A Canadian sync also returns purchases made in the U.S., so follow the warehouse.
+  const currency = country === "US" ? "USD" : "CAD";
 
   return {
     id,

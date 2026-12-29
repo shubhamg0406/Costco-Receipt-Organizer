@@ -15,7 +15,9 @@ const {
 const { buildPriceMatches, scanDeals } = require("./src/DealScanner");
 const { normalizeHistoryName, reconcileHistory } = require("./src/ReceiptHistory");
 const { findCanadianProduct } = require("./src/CostcoProductSearch");
-const SCHEMA_VERSION = 14;
+const { foldLinkedLines } = require("./src/LinkedLines");
+const { friendlySyncError } = require("./src/SyncErrors");
+const SCHEMA_VERSION = 16;
 
 console.debug = function() {};
 
@@ -319,6 +321,7 @@ async function parseReceipt(buffer, fileName, id, hash) {
     });
 
     const store = safeStore(parser);
+    const linkedItems = foldLinkedLines(items);
     const receipt = {
       id,
       fileName,
@@ -332,8 +335,8 @@ async function parseReceipt(buffer, fileName, id, hash) {
       subtotal: roundMoney(subtotal),
       tax: roundMoney(tax),
       total: roundMoney(total),
-      items,
-      itemCount: items.reduce((sum, item) => sum + Number(item.quantity || 1), 0),
+      items: linkedItems,
+      itemCount: linkedItems.filter(item => item.eventType !== "adjustment").reduce((sum, item) => sum + Number(item.quantity || 1), 0),
       receiptType: total < 0 ? "refund" : "purchase",
       status: "indexed",
       confidence: Math.abs(roundMoney(items.reduce((sum, item) => sum + item.total, 0) - total)) < 0.02 ? "high" : "review",
@@ -362,7 +365,7 @@ async function migrateLibrary() {
   if (index.schemaVersion >= SCHEMA_VERSION) return;
   const receipts = (index.receipts || []).map(existing => {
     const raw = storedDigitalRaw(existing);
-    const items = (existing.items || []).map(item => {
+    let items = (existing.items || []).map(item => {
       const grossAmount = item.grossAmount ?? item.amount;
       const rawItem = Number.isInteger(item.sourceIndex) ? raw?.itemArray?.[item.sourceIndex] : null;
       const quantity = rawItem
@@ -379,6 +382,20 @@ async function migrateLibrary() {
         fees: item.fees ?? 0
       };
     });
+    // Rebuild from Costco's own record where there is one; earlier versions counted coupons
+    // twice and listed savings and fees as separate purchases or returns.
+    if (raw) {
+      const edits = new Map(items.filter(item => Number.isInteger(item.sourceIndex)).map(item => [item.sourceIndex, item]));
+      const rebuilt = rebaseItemIds(convertDigitalReceipt(raw), existing.id);
+      if (existing.confidence === "reviewed") {
+        rebuilt.items.forEach(item => {
+          const edited = edits.get(item.sourceIndex);
+          if (edited) Object.assign(item, { name: edited.name, itemNumber: edited.itemNumber });
+        });
+      } else existing.confidence = rebuilt.confidence;
+      existing.currency = rebuilt.currency;
+      items = rebuilt.items;
+    } else items = foldLinkedLines(items);
     const rawItemCount = Math.abs(Number(raw?.totalItemCount || 0));
     return {
       ...existing,
@@ -390,12 +407,17 @@ async function migrateLibrary() {
       items
     };
   });
+  if (receipts.length) {
+    index.settings.setupComplete = true;
+    fs.copyFileSync(INDEX_PATH, `${INDEX_PATH}.before-schema-${SCHEMA_VERSION}`);
+  }
   for (const market of ["CA", "US"]) {
     const sync = index.syncByMarket[market] || emptySync(market);
     const membershipNumber = receipts.find(receipt => receipt.country === market && receipt.membershipNumber)?.membershipNumber || sync.identity?.membershipNumber || "";
     index.syncByMarket[market] = {
       ...sync,
       market,
+      lastError: sync.lastError ? friendlySyncError(sync.lastError, market) : sync.lastError,
       identity: { email: String(sync.identity?.email || ""), membershipNumber: String(membershipNumber) }
     };
   }
@@ -541,7 +563,7 @@ function saveDigitalReceipt(index, raw, market) {
   const normalizedRaw = {
     ...raw,
     warehouseCountry: raw.warehouseCountry || syncMarket,
-    currencyCode: raw.currencyCode || (syncMarket === "US" ? "USD" : "CAD")
+    currencyCode: raw.currencyCode || (normalizeMarket(raw.warehouseCountry || syncMarket) === "US" ? "USD" : "CAD")
   };
   const candidate = convertDigitalReceipt(normalizedRaw);
   candidate.source.market = syncMarket;
@@ -616,7 +638,10 @@ const server = http.createServer(async (req, res) => {
       if (updates.market !== undefined && !["CA", "US"].includes(String(updates.market).toUpperCase())) {
         return json(res, 400, { error: "Market must be CA or US." });
       }
-      if (updates.market !== undefined) index.settings.market = normalizeMarket(updates.market);
+      if (updates.market !== undefined) {
+        index.settings.market = normalizeMarket(updates.market);
+        index.settings.setupComplete = true;
+      }
       writeIndex(index);
       return json(res, 200, { settings: index.settings });
     }
