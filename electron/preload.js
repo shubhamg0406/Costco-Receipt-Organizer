@@ -2,9 +2,9 @@ const { contextBridge, ipcRenderer } = require("electron");
 
 contextBridge.exposeInMainWorld("receiptDesktop", {
   openReceiptFolder: receiptId => ipcRenderer.invoke("open-receipt-folder", receiptId),
-  copyReceiptsToFolder: receiptIds => ipcRenderer.invoke("copy-receipts-to-folder", receiptIds),
-  zipReceipts: receiptIds => ipcRenderer.invoke("zip-receipts", receiptIds),
-  shareReceipts: receiptIds => ipcRenderer.invoke("share-receipts", receiptIds),
+  copyReceiptsToFolder: (receiptIds, labelsByReceipt) => ipcRenderer.invoke("copy-receipts-to-folder", receiptIds, labelsByReceipt),
+  zipReceipts: (receiptIds, labelsByReceipt) => ipcRenderer.invoke("zip-receipts", receiptIds, labelsByReceipt),
+  shareReceipts: (receiptIds, labelsByReceipt) => ipcRenderer.invoke("share-receipts", receiptIds, labelsByReceipt),
   openCostcoSyncBrowser: options => ipcRenderer.invoke("open-costco-sync-browser", options),
   openProductBrowser: item => ipcRenderer.invoke("open-product-browser", item),
   findCostcoProduct: item => ipcRenderer.invoke("find-costco-product", item),

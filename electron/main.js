@@ -9,6 +9,7 @@ const { hasReceiptLibrary, migrateLegacyUserData } = require("./user-data");
 const { sendToWindow } = require("./window-messaging");
 const { findCanadianProduct } = require("../src/CostcoProductSearch");
 const { createOriginalReceiptBrowser, captureOriginalReceiptHtml, printOriginalReceipt } = require("./costco-original-receipts");
+const { bundleFileName } = require("./receipt-bundle-names");
 const {
   createPdfRenderer,
   fetchReceiptsFromPage,
@@ -114,28 +115,17 @@ function selectedReceiptFiles(receiptIds) {
   return files;
 }
 
-function safeReceiptName(receipt, usedNames) {
-  const original = String(receipt.fileName || `${receipt.id}.pdf`).replace(/[/:\\]/g, "-").replace(/^\.+/, "").trim() || `${receipt.id}.pdf`;
-  const extension = path.extname(original) || ".pdf";
-  const base = path.basename(original, path.extname(original));
-  let name = `${base}${extension}`;
-  let copy = 2;
-  while (usedNames.has(name.toLowerCase())) name = `${base} (${copy++})${extension}`;
-  usedNames.add(name.toLowerCase());
-  return name;
-}
-
-function copyReceiptFiles(files, destination) {
+function copyReceiptFiles(files, destination, labelsByReceipt = {}) {
   const usedNames = new Set();
   return files.map(({ receipt, filePath }) => {
-    const name = safeReceiptName(receipt, usedNames);
+    const name = bundleFileName(receipt, usedNames, labelsByReceipt?.[receipt.id]);
     const outputPath = path.join(destination, name);
     fs.copyFileSync(filePath, outputPath);
     return outputPath;
   });
 }
 
-ipcMain.handle("copy-receipts-to-folder", async (event, receiptIds) => {
+ipcMain.handle("copy-receipts-to-folder", async (event, receiptIds, labelsByReceipt) => {
   const owner = BrowserWindow.fromWebContents(event.sender) || mainWindow;
   const result = await dialog.showOpenDialog(owner, {
     title: "Choose a folder for the selected receipts",
@@ -143,12 +133,12 @@ ipcMain.handle("copy-receipts-to-folder", async (event, receiptIds) => {
     properties: ["openDirectory", "createDirectory"]
   });
   if (result.canceled || !result.filePaths[0]) return { canceled: true };
-  const copied = copyReceiptFiles(selectedReceiptFiles(receiptIds), result.filePaths[0]);
+  const copied = copyReceiptFiles(selectedReceiptFiles(receiptIds), result.filePaths[0], labelsByReceipt);
   shell.showItemInFolder(copied[0]);
   return { canceled: false, count: copied.length, directory: result.filePaths[0] };
 });
 
-ipcMain.handle("zip-receipts", async (event, receiptIds) => {
+ipcMain.handle("zip-receipts", async (event, receiptIds, labelsByReceipt) => {
   const owner = BrowserWindow.fromWebContents(event.sender) || mainWindow;
   const date = new Date().toISOString().slice(0, 10);
   const result = await dialog.showSaveDialog(owner, {
@@ -162,7 +152,7 @@ ipcMain.handle("zip-receipts", async (event, receiptIds) => {
   const bundleDirectory = path.join(stagingRoot, "Costco receipts");
   fs.mkdirSync(bundleDirectory);
   try {
-    const copied = copyReceiptFiles(selectedReceiptFiles(receiptIds), bundleDirectory);
+    const copied = copyReceiptFiles(selectedReceiptFiles(receiptIds), bundleDirectory, labelsByReceipt);
     if (fs.existsSync(result.filePath)) fs.unlinkSync(result.filePath);
     childProcess.execFileSync("/usr/bin/zip", ["-q", "-r", result.filePath, path.basename(bundleDirectory)], { cwd: stagingRoot });
     shell.showItemInFolder(result.filePath);
@@ -172,10 +162,16 @@ ipcMain.handle("zip-receipts", async (event, receiptIds) => {
   }
 });
 
-ipcMain.handle("share-receipts", (event, receiptIds) => {
+ipcMain.handle("share-receipts", (event, receiptIds, labelsByReceipt) => {
   const owner = BrowserWindow.fromWebContents(event.sender) || mainWindow;
   const files = selectedReceiptFiles(receiptIds);
-  const menu = new ShareMenu({ filePaths: files.map(file => file.filePath) });
+  // Share renamed copies so recipients see the return labels; the last batch is
+  // replaced on the next share because the share sheet reads files after we return.
+  const shareDirectory = path.join(os.tmpdir(), "costco-receipt-share");
+  fs.rmSync(shareDirectory, { recursive: true, force: true });
+  fs.mkdirSync(shareDirectory, { recursive: true });
+  const filePaths = copyReceiptFiles(files, shareDirectory, labelsByReceipt);
+  const menu = new ShareMenu({ filePaths });
   menu.popup({ window: owner });
   return { ok: true, count: files.length };
 });
@@ -583,7 +579,9 @@ async function performCostcoSync() {
         });
         summary[result.action] = Number(summary[result.action] || 0) + 1;
         if (result.needsPdf) {
-          originalBrowserPromise ||= createOriginalReceiptBrowser(costcoSyncWindow.webContents);
+          // A failed setup is not cached, so the next receipt gets a fresh attempt.
+          originalBrowserPromise ||= createOriginalReceiptBrowser(costcoSyncWindow.webContents)
+            .catch(error => { originalBrowserPromise = null; throw error; });
           originalBrowser ||= await originalBrowserPromise;
           renderer ||= await createPdfRenderer();
           let pdfBuffer;

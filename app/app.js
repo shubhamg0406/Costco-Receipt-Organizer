@@ -32,6 +32,7 @@ const state = {
   syncProgress: null,
   market: "CA",
   receiptCart: new Set(),
+  cartLabels: new Map(),
   activeView: "items",
   query: "",
   itemFilter: "all",
@@ -66,6 +67,7 @@ async function loadReceipts() {
     state.usingDemo = true;
   }
   state.receiptCart = new Set([...state.receiptCart].filter(id => state.receipts.some(receipt => receipt.id === id)));
+  state.cartLabels = new Map([...state.cartLabels].filter(([id]) => state.receiptCart.has(id)));
   await loadSupplementalData();
   render();
   maybeScanDeals();
@@ -705,7 +707,7 @@ function receiptTable(receipts) {
   const selectable = receipts.filter(receipt => receipt.hasDocument !== false);
   const allSelected = selectable.length > 0 && selectable.every(receipt => state.receiptCart.has(receipt.id));
   const visible = receipts.slice(0, state.listLimits.receipts);
-  return `<div class="receipt-table-shell data-scroll"><div class="receipt-table-grid receipt-table-head"><div class="receipt-select"><input id="select-visible-receipts" type="checkbox" aria-label="Select all filtered receipts" ${allSelected ? "checked" : ""} /></div><button data-receipt-sort="store">Store location${receiptSortIndicator("store")}</button><button data-receipt-sort="subtotal">Amount${receiptSortIndicator("subtotal")}</button><button data-receipt-sort="tax">Tax${receiptSortIndicator("tax")}</button><button data-receipt-sort="total">Total${receiptSortIndicator("total")}</button><button data-receipt-sort="items">Qty of items${receiptSortIndicator("items")}</button><button data-receipt-sort="type">Receipt type${receiptSortIndicator("type")}</button><button data-receipt-sort="date">Date${receiptSortIndicator("date")}</button></div>${visible.map(receipt => `<div class="receipt-table-grid receipt-table-row receipt-row ${state.receiptCart.has(receipt.id) ? "selected" : ""}" data-receipt-id="${escapeHtml(receipt.id)}"><div class="receipt-select"><input type="checkbox" data-receipt-cart="${escapeHtml(receipt.id)}" aria-label="Add ${escapeHtml(receipt.fileName || "receipt")} to receipt cart" ${state.receiptCart.has(receipt.id) ? "checked" : ""} ${receipt.hasDocument === false ? "disabled" : ""} /></div><div><strong>${escapeHtml(receipt.store || "Costco warehouse")}</strong><small>${escapeHtml(receipt.fileName || "Receipt document pending")}${receipt.source?.key ? " · Costco Sync" : ""}</small></div><div>${money(receipt.subtotal, receipt.currency)}</div><div>${money(receipt.tax, receipt.currency)}</div><div class="receipt-total">${money(receipt.total, receipt.currency)}</div><div>${receipt.itemCount || receipt.items.length}</div><div><span class="tag ${receiptIsRefund(receipt) ? "refund" : ""}">${receiptIsRefund(receipt) ? "Refund" : "Purchase"}</span></div><div>${shortDate(receipt.date)}</div></div>`).join("")}${infiniteSentinel("receipts", visible.length, receipts.length)}</div>`;
+  return `<div class="receipt-table-shell data-scroll"><div class="receipt-table-grid receipt-table-head"><div class="receipt-select"><input id="select-visible-receipts" type="checkbox" aria-label="Select all filtered receipts" ${allSelected ? "checked" : ""} /></div><button data-receipt-sort="store">Store location${receiptSortIndicator("store")}</button><button data-receipt-sort="subtotal">Amount${receiptSortIndicator("subtotal")}</button><button data-receipt-sort="tax">Tax${receiptSortIndicator("tax")}</button><button data-receipt-sort="total">Total${receiptSortIndicator("total")}</button><button data-receipt-sort="items">Qty of items${receiptSortIndicator("items")}</button><button data-receipt-sort="type">Receipt type${receiptSortIndicator("type")}</button><button data-receipt-sort="date">Date${receiptSortIndicator("date")}</button></div>${visible.map(receipt => `<div class="receipt-table-grid receipt-table-row receipt-row ${state.receiptCart.has(receipt.id) ? "selected" : ""}" data-receipt-id="${escapeHtml(receipt.id)}"><div class="receipt-select"><input type="checkbox" data-receipt-cart="${escapeHtml(receipt.id)}" aria-label="Add ${escapeHtml(receipt.fileName || "receipt")} to receipt cart" ${state.receiptCart.has(receipt.id) ? "checked" : ""} ${receipt.hasDocument === false ? "disabled" : ""} /></div><div><strong>${escapeHtml(receipt.store || "Costco warehouse")}</strong><small>${escapeHtml(receipt.fileName || "Receipt document pending")}${receipt.source?.key ? " · Costco Sync" : ""}${cartLabels(receipt.id).length ? ` · Return: ${escapeHtml(cartLabels(receipt.id).join(", "))}` : ""}</small></div><div>${money(receipt.subtotal, receipt.currency)}</div><div>${money(receipt.tax, receipt.currency)}</div><div class="receipt-total">${money(receipt.total, receipt.currency)}</div><div>${receipt.itemCount || receipt.items.length}</div><div><span class="tag ${receiptIsRefund(receipt) ? "refund" : ""}">${receiptIsRefund(receipt) ? "Refund" : "Purchase"}</span></div><div>${shortDate(receipt.date)}</div></div>`).join("")}${infiniteSentinel("receipts", visible.length, receipts.length)}</div>`;
 }
 
 function renderImports() {
@@ -724,12 +726,57 @@ function toggleReceiptCart(receiptId, force) {
   if (!receipt) return;
   if (receipt.hasDocument === false) return toast("This receipt document is still being created. Try again after sync finishes.");
   const shouldAdd = force === undefined ? !state.receiptCart.has(receiptId) : force;
-  if (shouldAdd) state.receiptCart.add(receiptId); else state.receiptCart.delete(receiptId);
+  if (shouldAdd) state.receiptCart.add(receiptId); else removeFromCart(receiptId);
   render();
+}
+
+function removeFromCart(receiptId) {
+  state.receiptCart.delete(receiptId);
+  state.cartLabels.delete(receiptId);
 }
 
 function selectedReceipts() {
   return state.receipts.filter(receipt => state.receiptCart.has(receipt.id));
+}
+
+// Return labels name the items being returned with a receipt; the saved PDF is
+// named after them ("CK gene, Serum.pdf"). The desktop app applies the same rule.
+function cleanReturnLabel(value) {
+  return String(value ?? "").replace(/[/:\\]/g, "-").replace(/\s+/g, " ").trim();
+}
+
+function cartLabels(receiptId) {
+  return state.cartLabels.get(receiptId) || [];
+}
+
+function addCartLabel(receiptId, value) {
+  const label = cleanReturnLabel(value);
+  const labels = cartLabels(receiptId);
+  if (!label || labels.some(existing => existing.toLowerCase() === label.toLowerCase())) return false;
+  state.cartLabels.set(receiptId, [...labels, label]);
+  return true;
+}
+
+function removeCartLabel(receiptId, label) {
+  const labels = cartLabels(receiptId).filter(existing => existing !== label);
+  if (labels.length) state.cartLabels.set(receiptId, labels); else state.cartLabels.delete(receiptId);
+}
+
+function returnFileName(receipt, extraLabel = "") {
+  const labels = [...cartLabels(receipt.id)];
+  const extra = cleanReturnLabel(extraLabel);
+  if (extra && !labels.some(existing => existing.toLowerCase() === extra.toLowerCase())) labels.push(extra);
+  return labels.length ? `${labels.join(", ")}.pdf` : (receipt.fileName || "Receipt PDF");
+}
+
+function cartLabelPayload() {
+  return Object.fromEntries([...state.cartLabels].filter(([id]) => state.receiptCart.has(id)));
+}
+
+function returnLabelChips(receiptId, attribute) {
+  const labels = cartLabels(receiptId);
+  if (!labels.length) return "";
+  return `<div class="return-label-chips">${labels.map(label => `<span class="return-chip">${escapeHtml(label)}<button type="button" ${attribute}="${escapeHtml(label)}" data-receipt="${escapeHtml(receiptId)}" aria-label="Remove label ${escapeHtml(label)}">×</button></span>`).join("")}</div>`;
 }
 
 function openPriceMethod() {
@@ -745,10 +792,23 @@ function openReceiptCart() {
     openDrawer(`<button class="drawer-close" id="drawer-close">×</button><div class="drawer-eyebrow">Receipt cart</div><h2 class="drawer-title">No receipts selected</h2><div class="drawer-number">Select a receipt in the Receipt Library, or add one from an item’s details.</div>`);
     return;
   }
-  openDrawer(`<button class="drawer-close" id="drawer-close">×</button><div class="drawer-eyebrow">Receipt cart</div><h2 class="drawer-title">${receipts.length} receipt${receipts.length === 1 ? "" : "s"} ready</h2><div class="drawer-number">Bundle the documents you need without changing your library.</div><div class="drawer-actions cart-drawer-actions"><button class="primary-button" data-cart-action="zip">Create ZIP</button><button class="secondary-button" data-cart-action="copy">Copy to folder</button><button class="secondary-button" data-cart-action="share">Share</button></div><div class="drawer-section"><h3>Selected receipts</h3>${receipts.map(receipt => `<div class="drawer-receipt cart-receipt"><button class="cart-receipt-main" data-open-cart-receipt="${escapeHtml(receipt.id)}"><span><strong>${escapeHtml(receipt.store || "Costco warehouse")}</strong><small>${shortDate(receipt.date)} · ${marketName(receiptMarket(receipt))} · ${escapeHtml(receipt.fileName || "Receipt PDF")}</small></span><strong>${receiptMoney(receipt, receipt.total)}</strong></button><button class="cart-remove" data-remove-cart-receipt="${escapeHtml(receipt.id)}" aria-label="Remove receipt">×</button></div>`).join("")}</div>`);
+  openDrawer(`<button class="drawer-close" id="drawer-close">×</button><div class="drawer-eyebrow">Receipt cart</div><h2 class="drawer-title">${receipts.length} receipt${receipts.length === 1 ? "" : "s"} ready</h2><div class="drawer-number">Bundle the documents you need without changing your library.</div><div class="drawer-actions cart-drawer-actions"><button class="primary-button" data-cart-action="zip">Create ZIP</button><button class="secondary-button" data-cart-action="copy">Copy to folder</button><button class="secondary-button" data-cart-action="share">Share</button></div><div class="drawer-section"><h3>Selected receipts</h3>${receipts.map(receipt => `<div class="cart-entry"><div class="drawer-receipt cart-receipt"><button class="cart-receipt-main" data-open-cart-receipt="${escapeHtml(receipt.id)}"><span><strong>${escapeHtml(receipt.store || "Costco warehouse")}</strong><small>${shortDate(receipt.date)} · ${marketName(receiptMarket(receipt))}</small></span><strong>${receiptMoney(receipt, receipt.total)}</strong></button><button class="cart-remove" data-remove-cart-receipt="${escapeHtml(receipt.id)}" aria-label="Remove receipt">×</button></div>${returnLabelChips(receipt.id, "data-remove-cart-label")}<form class="return-label-row compact" data-cart-label-form="${escapeHtml(receipt.id)}"><input type="text" maxlength="80" placeholder="Add an item you're returning" aria-label="Add return label" /><button type="submit" class="text-button">Add</button></form><small class="return-file-name">Saves as <strong>${escapeHtml(returnFileName(receipt))}</strong></small></div>`).join("")}</div>`);
   $$('[data-cart-action]').forEach(button => button.addEventListener("click", () => runCartAction(button.dataset.cartAction, button)));
+  $$('[data-remove-cart-label]').forEach(button => button.addEventListener("click", () => {
+    removeCartLabel(button.dataset.receipt, button.dataset.removeCartLabel);
+    openReceiptCart();
+    render();
+  }));
+  $$('[data-cart-label-form]').forEach(form => form.addEventListener("submit", event => {
+    event.preventDefault();
+    const input = form.querySelector("input");
+    if (!addCartLabel(form.dataset.cartLabelForm, input.value)) return toast(cleanReturnLabel(input.value) ? "That label is already on this receipt." : "Type the item you're returning first.");
+    openReceiptCart();
+    render();
+    $(`[data-cart-label-form="${CSS.escape(form.dataset.cartLabelForm)}"] input`)?.focus();
+  }));
   $$('[data-remove-cart-receipt]').forEach(button => button.addEventListener("click", () => {
-    state.receiptCart.delete(button.dataset.removeCartReceipt);
+    removeFromCart(button.dataset.removeCartReceipt);
     openReceiptCart();
     render();
   }));
@@ -764,7 +824,7 @@ async function runCartAction(action, button) {
   const original = button?.textContent;
   if (button) { button.disabled = true; button.textContent = action === "share" ? "Opening Share…" : "Working…"; }
   try {
-    const result = await handler(ids);
+    const result = await handler(ids, cartLabelPayload());
     if (!result?.canceled && action !== "share") toast(`${result.count} receipt${result.count === 1 ? "" : "s"} ${action === "zip" ? "added to a ZIP" : "copied"}.`);
   } catch (error) {
     toast(error.message || "The receipt action could not be completed.");
@@ -789,7 +849,7 @@ function bindRows() {
   $("#select-visible-receipts")?.addEventListener("click", event => {
     event.stopPropagation();
     filteredReceipts().filter(receipt => receipt.hasDocument !== false).forEach(receipt => {
-      if (event.target.checked) state.receiptCart.add(receipt.id); else state.receiptCart.delete(receipt.id);
+      if (event.target.checked) state.receiptCart.add(receipt.id); else removeFromCart(receipt.id);
     });
     render();
   });
@@ -894,12 +954,36 @@ function openItem(itemId, receiptId, skipEnrichment = false) {
   const refundedTotal = matches.filter(match => eventType(match) === "refund").reduce((sum, match) => sum + Number(match.total || 0), 0);
   const lifetimeNet = boughtTotal + refundedTotal;
   const costcoLinkAction = item.product?.productUrl ? `<button class="secondary-button" id="open-costco-link-button">Open product source</button>` : "";
-  const receiptCartAction = `<button class="secondary-button" id="add-item-receipt-cart" ${item.receipt.hasDocument === false ? "disabled" : ""}>${state.receiptCart.has(item.receipt.id) ? "Remove receipt from cart" : "Add receipt to cart"}</button>`;
+  const inCart = state.receiptCart.has(item.receipt.id);
+  const noDocument = item.receipt.hasDocument === false;
+  const returnPanel = `<div class="return-label-panel"><div class="return-label-head"><strong>${inCart ? "This receipt is in your cart" : "Return with this receipt"}</strong>${inCart ? `<button type="button" class="text-button" id="remove-item-receipt-cart">Remove receipt from cart</button>` : ""}</div><p>${inCart ? "Add this item too if you're returning it on the same receipt." : "Name the item you're returning. The saved PDF uses this name."}</p>${returnLabelChips(item.receipt.id, "data-remove-item-label")}<form class="return-label-row" id="return-label-form"><input id="return-label-input" type="text" maxlength="80" placeholder="Name it, e.g. ${escapeHtml(displayName(item))}" aria-label="Item you're returning" ${noDocument ? "disabled" : ""} /><button type="submit" class="${inCart ? "secondary-button" : "primary-button"}" id="add-item-receipt-cart" ${noDocument ? "disabled" : ""}>${inCart ? "Add to this receipt" : "Add receipt to cart"}</button></form><small class="return-file-name">${noDocument ? "This receipt's original PDF hasn't been saved yet. Sync again first." : `Saves as <strong id="return-file-preview">${escapeHtml(returnFileName(item.receipt))}</strong>`}</small></div>`;
   const suggestedLabel = item.product?.productUrl ? displayName(item) : item.product?.lookupStatus === "not-found" ? "No automatic match" : "Searching automatically";
-  openDrawer(`<button class="drawer-close" id="drawer-close">×</button><div class="drawer-eyebrow">${eventType(item) === "refund" ? "Refund event" : "Purchase event"}</div>${productImage(item)}<h2 class="drawer-title">${escapeHtml(displayName(item))}${quantityLabel(item)}</h2><div class="drawer-number">Item #${escapeHtml(item.itemNumber)} · Receipt name: ${escapeHtml(item.name)}</div><div class="detail-price"><div><span>${eventType(item) === "refund" ? "Refunded" : "Total paid"}</span><strong>${money(item.total)}</strong></div><span>${enrichmentLabel(item)}</span></div><p class="metadata-note">${escapeHtml(enrichmentDescription(item))}</p><div class="detail-grid"><div class="detail-field"><label>Suggested product</label><strong>${escapeHtml(suggestedLabel)}</strong></div><div class="detail-field"><label>Product source</label><strong>${item.product?.productUrl ? escapeHtml(item.product.source || "Matched") : "Not matched yet"}</strong></div><div class="detail-field"><label>Quantity</label><strong>${Number(item.quantity || 1)}</strong></div><div class="detail-field"><label>Unit price</label><strong>${money(item.unitAmount ?? (Number(item.grossAmount || item.amount || 0) / Number(item.quantity || 1)))}</strong></div><div class="detail-field"><label>Gross item amount</label><strong>${money(item.grossAmount ?? item.amount)}</strong></div><div class="detail-field"><label>Discount</label><strong>${Number(item.discount || 0) ? money(item.discount) : "None"}</strong></div><div class="detail-field"><label>Allocated tax</label><strong>${money(item.allocatedTax)}</strong></div><div class="detail-field"><label>Receipt date</label><strong>${shortDate(item.receipt.date)}</strong></div></div><div class="drawer-actions"><button class="primary-button" id="open-item-pdf" ${item.receipt.hasDocument === false ? "disabled" : ""}>Open Receipt</button><button class="secondary-button" id="open-item-folder-button" ${item.receipt.hasDocument === false ? "disabled" : ""}>Open Folder</button>${receiptCartAction}<button class="secondary-button" id="find-product-details-button">Find Product Details</button>${costcoLinkAction}</div><div class="drawer-section"><h3>Item position</h3><div class="detail-grid"><div class="detail-field"><label>Purchases</label><strong>${money(boughtTotal)}</strong></div><div class="detail-field"><label>Refunds</label><strong>${money(refundedTotal)}</strong></div><div class="detail-field"><label>Net position</label><strong>${money(lifetimeNet)}</strong></div><div class="detail-field"><label>Events</label><strong>${matches.length}</strong></div></div></div><div class="drawer-section"><h3>Purchase history · ${matches.length} events</h3>${matches.map(match => `<div class="drawer-receipt"><div><strong><span class="event-label ${eventClass(match)}">${eventLabel(match)}</span> · ${shortDate(match.receipt.date)}</strong><small>${escapeHtml(match.receipt.store || "Costco warehouse")} · ${adjustmentText(match) || "No adjustment"}${linkedHistoryText(match) ? ` · ${escapeHtml(linkedHistoryText(match))}` : ""} · ${money(match.allocatedTax)} tax allocated</small></div><strong>${money(match.total)}</strong></div>`).join("")}</div>`);
+  openDrawer(`<button class="drawer-close" id="drawer-close">×</button><div class="drawer-eyebrow">${eventType(item) === "refund" ? "Refund event" : "Purchase event"}</div>${productImage(item)}<h2 class="drawer-title">${escapeHtml(displayName(item))}${quantityLabel(item)}</h2><div class="drawer-number">Item #${escapeHtml(item.itemNumber)} · Receipt name: ${escapeHtml(item.name)}</div><div class="detail-price"><div><span>${eventType(item) === "refund" ? "Refunded" : "Total paid"}</span><strong>${money(item.total)}</strong></div><span>${enrichmentLabel(item)}</span></div><p class="metadata-note">${escapeHtml(enrichmentDescription(item))}</p><div class="detail-grid"><div class="detail-field"><label>Suggested product</label><strong>${escapeHtml(suggestedLabel)}</strong></div><div class="detail-field"><label>Product source</label><strong>${item.product?.productUrl ? escapeHtml(item.product.source || "Matched") : "Not matched yet"}</strong></div><div class="detail-field"><label>Quantity</label><strong>${Number(item.quantity || 1)}</strong></div><div class="detail-field"><label>Unit price</label><strong>${money(item.unitAmount ?? (Number(item.grossAmount || item.amount || 0) / Number(item.quantity || 1)))}</strong></div><div class="detail-field"><label>Gross item amount</label><strong>${money(item.grossAmount ?? item.amount)}</strong></div><div class="detail-field"><label>Discount</label><strong>${Number(item.discount || 0) ? money(item.discount) : "None"}</strong></div><div class="detail-field"><label>Allocated tax</label><strong>${money(item.allocatedTax)}</strong></div><div class="detail-field"><label>Receipt date</label><strong>${shortDate(item.receipt.date)}</strong></div></div><div class="drawer-actions"><button class="primary-button" id="open-item-pdf" ${item.receipt.hasDocument === false ? "disabled" : ""}>Open Receipt</button><button class="secondary-button" id="open-item-folder-button" ${item.receipt.hasDocument === false ? "disabled" : ""}>Open Folder</button><button class="secondary-button" id="find-product-details-button">Find Product Details</button>${costcoLinkAction}</div>${returnPanel}<div class="drawer-section"><h3>Item position</h3><div class="detail-grid"><div class="detail-field"><label>Purchases</label><strong>${money(boughtTotal)}</strong></div><div class="detail-field"><label>Refunds</label><strong>${money(refundedTotal)}</strong></div><div class="detail-field"><label>Net position</label><strong>${money(lifetimeNet)}</strong></div><div class="detail-field"><label>Events</label><strong>${matches.length}</strong></div></div></div><div class="drawer-section"><h3>Purchase history · ${matches.length} events</h3>${matches.map(match => `<div class="drawer-receipt"><div><strong><span class="event-label ${eventClass(match)}">${eventLabel(match)}</span> · ${shortDate(match.receipt.date)}</strong><small>${escapeHtml(match.receipt.store || "Costco warehouse")} · ${adjustmentText(match) || "No adjustment"}${linkedHistoryText(match) ? ` · ${escapeHtml(linkedHistoryText(match))}` : ""} · ${money(match.allocatedTax)} tax allocated</small></div><strong>${money(match.total)}</strong></div>`).join("")}</div>`);
   $("#open-item-pdf")?.addEventListener("click", () => openReceiptPdf(item.receipt));
   $("#open-item-folder-button")?.addEventListener("click", () => openReceiptFolder(item.receipt));
-  $("#add-item-receipt-cart")?.addEventListener("click", () => { toggleReceiptCart(item.receipt.id); openItem(item.id, item.receipt.id, true); });
+  const reopenItem = () => openItem(item.id, item.receipt.id, true);
+  $("#return-label-input")?.addEventListener("input", event => {
+    const preview = $("#return-file-preview");
+    if (preview) preview.textContent = returnFileName(item.receipt, event.target.value);
+  });
+  $("#return-label-form")?.addEventListener("submit", event => {
+    event.preventDefault();
+    const value = $("#return-label-input").value;
+    const receiptId = item.receipt.id;
+    if (!state.receiptCart.has(receiptId)) {
+      toggleReceiptCart(receiptId, true);
+      if (!state.receiptCart.has(receiptId)) return;
+      addCartLabel(receiptId, value);
+    } else if (!addCartLabel(receiptId, value)) {
+      return toast(cleanReturnLabel(value) ? "That item is already labelled on this receipt." : "Type the item you're returning first.");
+    }
+    render();
+    reopenItem();
+    $("#return-label-input")?.focus();
+    toast(`Receipt in cart · saves as ${returnFileName(item.receipt)}`);
+  });
+  $("#remove-item-receipt-cart")?.addEventListener("click", () => { toggleReceiptCart(item.receipt.id, false); reopenItem(); });
+  $$('[data-remove-item-label]').forEach(button => button.addEventListener("click", () => { removeCartLabel(button.dataset.receipt, button.dataset.removeItemLabel); render(); reopenItem(); }));
   $("#find-product-details-button")?.addEventListener("click", async () => {
     if (!window.receiptDesktop?.openProductBrowser) return window.open(googleProductSearchUrl(item), "_blank");
     try {

@@ -27,7 +27,9 @@ async function createOriginalReceiptBrowser(sourceContents) {
     })()`);
     await window.loadURL(url);
     await waitFor(window.webContents, `Boolean(window.webpackChunkmy_costco_web && document.querySelector('[role="tab"]'))`, 'Costco receipt application did not load.');
-    await window.webContents.executeJavaScript(`(() => {
+    // Electron hides errors thrown inside page scripts behind "Script failed to execute",
+    // so the adapter returns its error message and it is rethrown here.
+    const setupError = await window.webContents.executeJavaScript(`(() => { try {
       let require;
       window.webpackChunkmy_costco_web.push([['receipt-archive-' + Date.now()], {}, runtime => { require = runtime; }]);
       const modules = Object.entries(require.m);
@@ -40,9 +42,32 @@ async function createOriginalReceiptBrowser(sourceContents) {
       const gas = find(s => s.includes('GasCarReceipt') && s.includes('dataToPrint')).default;
       const dom = find(s => /\\.createPortal=/.test(s) && /\\.render=/.test(s));
       // These dependencies are supplied by Costco's loaded application, not bundled copies.
-      const React = require(96540);
-      const { Provider } = require(39204);
-      const { ThemeProvider } = require(98591);
+      // Webpack module ids change whenever Costco redeploys, so the last known id is only
+      // tried first; otherwise each module is found by its source and checked by its exports.
+      const tryRequire = id => { try { return require(id); } catch { return null; } };
+      const resolve = (label, knownId, hint, ...validators) => {
+        const known = tryRequire(knownId);
+        if (known && validators.some(valid => valid(known))) return known;
+        for (const valid of validators) {
+          for (const [id, factory] of modules) {
+            if (!hint(factory.toString())) continue;
+            const candidate = tryRequire(id);
+            if (candidate && valid(candidate)) return candidate;
+          }
+        }
+        throw new Error('Costco changed its receipt renderer (' + label + ' not found). Original PDFs cannot be saved until the adapter is updated.');
+      };
+      const isFn = value => typeof value === 'function';
+      const React = resolve('React', 96540,
+        s => s.includes('react.element') || s.includes('react.transitional.element'),
+        m => isFn(m.createElement) && isFn(m.useState) && isFn(m.Component));
+      const { Provider } = resolve('Redux Provider', 39204,
+        s => s.includes('Provider') && (s.includes('useSelector') || s.includes('ReactReduxContext')),
+        m => isFn(m.Provider) && (isFn(m.useSelector) || isFn(m.connect)));
+      const { ThemeProvider } = resolve('ThemeProvider', 98591,
+        s => s.includes('ThemeProvider'),
+        m => isFn(m.ThemeProvider) && isFn(m.createTheme),
+        m => isFn(m.ThemeProvider));
       const { MuiCostcoTheme: theme } = find(s => s.includes('t.MuiCostcoTheme=') && s.includes('createTheme'));
       const store = find(s => s.includes('setChangeListener') && s.includes('runSaga') && s.includes('createStore')).default;
       if (!React.createElement || !Provider || !ThemeProvider || !store?.getState || !dom.render) throw new Error('Costco receipt renderer is incompatible.');
@@ -56,7 +81,9 @@ async function createOriginalReceiptBrowser(sourceContents) {
         },
         sourceUrl: location.href
       };
-    })()`);
+      return null;
+    } catch (error) { return String(error && error.message || error); } })()`);
+    if (setupError) throw new Error(setupError);
     return window;
   } catch (error) {
     window.destroy();
@@ -67,7 +94,8 @@ async function createOriginalReceiptBrowser(sourceContents) {
 async function captureOriginalReceiptHtml(contents, raw) {
   const barcode = String(raw.transactionBarcode || '').trim();
   if (!barcode) throw new Error('Costco receipt has no transaction barcode; its original cannot be matched safely.');
-  await contents.executeJavaScript(`window.costcoOriginalArchive.render(${JSON.stringify(raw)})`);
+  const renderError = await contents.executeJavaScript(`(() => { try { window.costcoOriginalArchive.render(${JSON.stringify(raw)}); return null; } catch (error) { return 'Costco receipt could not be rendered: ' + String(error && error.message || error); } })()`);
+  if (renderError) throw new Error(renderError);
   // Costco's Print Receipt handler copies dataToPrint.innerHTML into its print frame.
   // Archive that exact same markup, with the original logo and barcode images embedded.
   return waitFor(contents, `(() => {
