@@ -9,6 +9,7 @@ const { hasReceiptLibrary, migrateLegacyUserData } = require("./user-data");
 const { sendToWindow } = require("./window-messaging");
 const { findCanadianProduct } = require("../src/CostcoProductSearch");
 const { createOriginalReceiptBrowser, captureOriginalReceiptHtml, printOriginalReceipt } = require("./costco-original-receipts");
+const { friendlySyncError } = require("../src/SyncErrors");
 const { bundleFileName } = require("./receipt-bundle-names");
 const {
   createPdfRenderer,
@@ -621,8 +622,9 @@ async function performCostcoSync() {
     await setSyncToolbar({ status: `${message}. ${summary.failed ? "Sync again to retry missing originals." : "Choose Done to close."}`, statusKind: summary.failed ? "error" : "success", disabled: false, progress: 100, market, accountLabel: syncAccountLabel(identity), complete: true });
     sendSyncProgress({ phase: "complete", current: summary.total, total: summary.total, market, identity, message, summary, sync: completed.sync });
   } catch (error) {
+    const reason = friendlySyncError(error.message, market);
     summary.failed = Math.max(1, summary.failed);
-    summary.lastError = error.message;
+    summary.lastError = reason;
     try {
       await localApi(`/api/sync/complete?market=${market}`, {
         method: "POST",
@@ -630,8 +632,8 @@ async function performCostcoSync() {
         body: JSON.stringify({ ...summary, identity })
       });
     } catch {}
-    await setSyncToolbar({ status: error.message || "Costco Sync could not finish", statusKind: "error", disabled: false, market, accountLabel: syncAccountLabel(identity) });
-    sendSyncProgress({ phase: "error", current: 0, total: summary.total, market, identity, message: error.message || "Costco Sync could not finish", summary });
+    await setSyncToolbar({ status: reason, statusKind: "error", disabled: false, market, accountLabel: syncAccountLabel(identity) });
+    sendSyncProgress({ phase: "error", current: 0, total: summary.total, market, identity, message: reason, summary });
   } finally {
     if (originalBrowser && !originalBrowser.isDestroyed()) originalBrowser.destroy();
     if (renderer && !renderer.isDestroyed()) renderer.destroy();
