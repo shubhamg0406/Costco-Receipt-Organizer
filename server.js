@@ -17,6 +17,7 @@ const { normalizeHistoryName, reconcileHistory } = require("./src/ReceiptHistory
 const { findCanadianProduct } = require("./src/CostcoProductSearch");
 const { foldLinkedLines } = require("./src/LinkedLines");
 const { friendlySyncError } = require("./src/SyncErrors");
+const { applyDealNames } = require("./src/ProductNames");
 const SCHEMA_VERSION = 16;
 
 console.debug = function() {};
@@ -362,7 +363,10 @@ function storedMembershipNumber(receipt, raw = storedDigitalRaw(receipt)) {
 
 async function migrateLibrary() {
   const index = readIndex();
-  if (index.schemaVersion >= SCHEMA_VERSION) return;
+  if (index.schemaVersion >= SCHEMA_VERSION) {
+    if (applyDealNames(index).length) writeIndex(index);
+    return;
+  }
   const receipts = (index.receipts || []).map(existing => {
     const raw = storedDigitalRaw(existing);
     let items = (existing.items || []).map(item => {
@@ -422,6 +426,7 @@ async function migrateLibrary() {
     };
   }
   reconcileHistory(receipts);
+  applyDealNames(index);
   writeIndex({ ...index, schemaVersion: SCHEMA_VERSION, receipts });
   if (receipts.length) console.log(`Updated ${receipts.length} receipt${receipts.length === 1 ? "" : "s"} to library schema ${SCHEMA_VERSION}.`);
 }
@@ -642,6 +647,7 @@ const server = http.createServer(async (req, res) => {
         index.settings.market = normalizeMarket(updates.market);
         index.settings.setupComplete = true;
       }
+      if (updates.productLookupPausedUntil !== undefined) index.settings.productLookupPausedUntil = Number(updates.productLookupPausedUntil) || 0;
       writeIndex(index);
       return json(res, 200, { settings: index.settings });
     }
@@ -727,8 +733,9 @@ const server = http.createServer(async (req, res) => {
         const latestIndex = readIndex();
         latestIndex.dealsByMarket[market] = result.deals;
         latestIndex.dealScans[market] = { market, status: result.errors.length ? "partial" : "complete", scannedAt: result.scannedAt, pages: result.pages, errors: result.errors };
+        const products = applyDealNames(latestIndex);
         writeIndex(latestIndex);
-        return json(res, 200, { market, deals: latestIndex.dealsByMarket[market], scan: latestIndex.dealScans[market] });
+        return json(res, 200, { market, products, deals: latestIndex.dealsByMarket[market], scan: latestIndex.dealScans[market] });
       } catch (error) {
         const latestIndex = readIndex();
         latestIndex.dealScans[market] = { ...(latestIndex.dealScans[market] || emptyDealScan(market)), market, status: "error", attemptedAt: new Date().toISOString(), errors: [{ error: error.message }] };
