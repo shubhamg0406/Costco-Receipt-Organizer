@@ -5,6 +5,7 @@ const { injectSyncToolbar } = require("../electron/costco-sync");
 
 const pause = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const PRODUCT_URL = "https://www.costco.ca/p/-/licensed-womens-pajama-set-2-piece/4000442449";
+const US_PRODUCT_URL = "https://www.costco.com/p/-/licensed-womens-pajama-set-2-piece/4000442449";
 const IMAGE_PNG = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64");
 
 let requireVerification = false;
@@ -17,7 +18,8 @@ const mockServer = http.createServer((request, response) => {
   if (request.url.startsWith("/search")) {
     if (requireVerification) { response.writeHead(200, { "Content-Type": "text/html" }); return response.end("<html><body>Our systems have detected unusual traffic. Verify you are not a robot.</body></html>"); }
     const origin = `http://127.0.0.1:${mockServer.address().port}`;
-    const page = `<!doctype html><html><body><main><a href="${PRODUCT_URL}"><article><img src="${origin}/image.png" width="160" height="120" alt="Product"><h3>Licensed Women's Pajama Set, 2-piece</h3><span>Item 1969525</span></article></a></main></body></html>`;
+    const productUrl = new URL(request.url, origin).searchParams.get("q")?.startsWith("Costco.com") ? US_PRODUCT_URL : PRODUCT_URL;
+    const page = `<!doctype html><html><body><main><a href="${productUrl}"><article><img src="${origin}/image.png" width="160" height="120" alt="Product"><h3>Licensed Women's Pajama Set, 2-piece</h3><span>Item 1969525</span></article></a></main></body></html>`;
     const output = delayedResult ? `<html><body><main id="delayed"></main><script>setTimeout(() => { document.getElementById("delayed").innerHTML = ${JSON.stringify(page.match(/<main>([\s\S]*)<\/main>/)[1])}; }, 2200);</script></body></html>` : page;
     response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(output) });
     return response.end(output);
@@ -26,6 +28,20 @@ const mockServer = http.createServer((request, response) => {
   response.writeHead(200, { "Content-Type": "text/html; charset=utf-8", "Content-Length": Buffer.byteLength(page) });
   response.end(page);
 });
+
+// Stand in for Costco.ca's search, which refuses automated requests. Other requests are untouched.
+const canadianSearches = [];
+const realFetch = globalThis.fetch;
+globalThis.fetch = (input, options) => {
+  const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+  if (url.hostname !== "search.costco.ca") return realFetch(input, options);
+  canadianSearches.push(url.searchParams.get("q"));
+  const docs = [
+    { item_number: "19695250", item_product_name: "A different item", group_id: "1" },
+    { item_number: "1969525", item_product_name: "Licensed Women's Pajama Set, 2-piece", group_id: "4000442449" }
+  ];
+  return Promise.resolve(new Response(JSON.stringify({ response: { docs } }), { status: 200 }));
+};
 
 async function waitFor(callback, label, timeout = 25000) {
   const started = Date.now();
@@ -83,12 +99,19 @@ async function run() {
     runs.push({ opened: result, loadedUrl, toolbar, closed: true });
   }
 
+  // Canada looks items up in Costco.ca's own search, by exact item number.
+  const canadian = await mainWindow.webContents.executeJavaScript(`window.receiptDesktop.findCostcoProduct({ itemNumber: "1969525", name: "K.SPADE PJ", domain: "Costco.ca" })`);
+  assert.equal(canadian.url, "https://www.costco.ca/p/-/4000442449");
+  assert.equal(canadian.source, "Costco Canada product search");
+  assert.deepEqual(canadianSearches, ["1969525"]);
+
+  // The U.S. uses a web search, which can be slow or ask for verification.
   delayedResult = true;
-  const automatic = await mainWindow.webContents.executeJavaScript(`window.receiptDesktop.findCostcoProduct({ itemNumber: "1969525", name: "K.SPADE PJ", domain: "Costco.ca" })`);
-  assert.equal(automatic.url, PRODUCT_URL);
+  const automatic = await mainWindow.webContents.executeJavaScript(`window.receiptDesktop.findCostcoProduct({ itemNumber: "1969525", name: "K.SPADE PJ", domain: "Costco.com" })`);
+  assert.equal(automatic.url, US_PRODUCT_URL);
   delayedResult = false;
   requireVerification = true;
-  const verificationError = await mainWindow.webContents.executeJavaScript(`window.receiptDesktop.findCostcoProduct({ itemNumber: "1969525", name: "K.SPADE PJ", domain: "Costco.ca" }).then(() => "", error => error.message)`);
+  const verificationError = await mainWindow.webContents.executeJavaScript(`window.receiptDesktop.findCostcoProduct({ itemNumber: "1969525", name: "K.SPADE PJ", domain: "Costco.com" }).then(() => "", error => error.message)`);
   assert(verificationError.includes("verification"));
   requireVerification = false;
   const productResult = await mainWindow.webContents.executeJavaScript(`window.receiptDesktop.openProductBrowser({ itemNumber: "1969525", name: "K.SPADE PJ", domain: "Costco.ca" })`);

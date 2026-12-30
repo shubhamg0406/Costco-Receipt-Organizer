@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   unit:
-    runs-on: macos-15
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Check out repository
