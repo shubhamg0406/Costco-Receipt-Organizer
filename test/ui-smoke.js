@@ -40,12 +40,20 @@ async function viewMetrics(contents, rowSelector, fixedSelector) {
   })()`);
 }
 
-async function loadMore(contents) {
-  await contents.executeJavaScript(`(() => {
+// Scrolls to the end and waits for more rows. A first launch on a busy Mac can take a few
+// seconds to draw its first frame, and rows only load once a frame is drawn. The caller
+// still asserts that rows were added.
+async function loadMore(contents, rowSelector, timeout = 12000) {
+  const countRows = `document.querySelectorAll(${JSON.stringify(rowSelector)}).length`;
+  const before = await contents.executeJavaScript(countRows);
+  const hasMore = await contents.executeJavaScript(`(() => {
     const scroll = document.querySelector("#view-content .data-scroll");
     scroll.scrollTop = scroll.scrollHeight;
+    return Boolean(scroll.querySelector(".infinite-sentinel"));
   })()`);
-  await pause(900);
+  const started = Date.now();
+  while (hasMore && Date.now() - started < timeout && await contents.executeJavaScript(countRows) <= before) await pause(100);
+  await pause(300);
 }
 
 async function run() {
@@ -74,7 +82,7 @@ async function run() {
   assert.equal(itemsBefore.hasQtyColumn, true);
   assert(["auto", "scroll"].includes(itemsBefore.overflowY));
   assert(itemsBefore.scrollHeight > itemsBefore.clientHeight);
-  await loadMore(window.webContents);
+  await loadMore(window.webContents, ".table-shell > .item-row");
   const itemsAfter = await viewMetrics(window.webContents, ".table-shell > .item-row", ".search-bar-shell");
   assert(itemsAfter.rows > itemsBefore.rows, `Expected item infinite scroll to load beyond ${itemsBefore.rows} rows`);
   assert(Math.abs(itemsAfter.fixedTop - itemsBefore.fixedTop) < 1);
@@ -85,7 +93,7 @@ async function run() {
   const receiptsBefore = await viewMetrics(window.webContents, ".receipt-table-row", ".receipt-controls");
   await capture("receipts");
   assert(receiptsBefore.scrollHeight > receiptsBefore.clientHeight);
-  await loadMore(window.webContents);
+  await loadMore(window.webContents, ".receipt-table-row");
   const receiptsAfter = await viewMetrics(window.webContents, ".receipt-table-row", ".receipt-controls");
   if (receiptsBefore.total > receiptsBefore.rows) {
     assert(receiptsAfter.rows > receiptsBefore.rows, `Expected receipt infinite scroll to load beyond ${receiptsBefore.rows} rows`);
@@ -142,7 +150,7 @@ async function run() {
   })()`);
   await waitFor(window.webContents, `document.querySelectorAll(".match-row").length === 30`);
   const priceBefore = await viewMetrics(window.webContents, ".match-row", ".price-toolbar");
-  await loadMore(window.webContents);
+  await loadMore(window.webContents, ".match-row");
   const priceAfter = await viewMetrics(window.webContents, ".match-row", ".price-toolbar");
   assert(priceAfter.rows > priceBefore.rows, `Expected Price Match infinite scroll to load beyond ${priceBefore.rows} rows`);
   assert(Math.abs(priceAfter.fixedTop - priceBefore.fixedTop) < 1);
@@ -161,7 +169,10 @@ async function run() {
     select.dispatchEvent(new Event("change", { bubbles: true }));
   })()`);
   await waitFor(window.webContents, `document.querySelector("#market-select").value === "US" && document.querySelector(".page-intro")?.textContent.includes("United States")`);
-  const settings = await (await fetch(`${UI_URL}/api/settings`)).json();
+  // The page switches before the setting is saved, so give the save time to finish.
+  const readSettings = async () => (await fetch(`${UI_URL}/api/settings`)).json();
+  let settings = await readSettings();
+  for (const started = Date.now(); settings.settings.market !== "US" && Date.now() - started < 12000; settings = await readSettings()) await pause(100);
   assert.equal(settings.settings.market, "US");
   await window.webContents.executeJavaScript(`(() => {
     const select = document.querySelector("#market-select");
